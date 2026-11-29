@@ -1153,7 +1153,10 @@ def stats(c, since=None):
     def pretty_day(d):
         try: return datetime.strptime(d, "%Y-%m-%d").strftime("%a %b {d}, %Y").format(d=datetime.strptime(d, "%Y-%m-%d").day)
         except Exception: return d
-    SPD = "output_tokens*1.0/eval_s"; SPW = "eval_s>0 AND output_tokens>=20"
+    # Best tok/s (leaderboard and Speed Demon / Sloth) is output_tokens / eval_s.
+    # Ignore decode windows under 0.25s: a streamed reply flushed in one burst can
+    # make eval_s a few milliseconds and invent thousands of tok/s.
+    SPD = "output_tokens*1.0/eval_s"; SPW = "eval_s>=0.25 AND output_tokens>=20"
     r = top(SPD, SPW); add("🏎️", "Speed Demon", r and "%.1f tok/s" % r[0], r and f"{r[1]}, fastest single generation", r and r[2], hint="Needs a chat/generate run with 20+ output tokens.")
     r = top(SPD, SPW, asc=True); add("🐢", "Thoughtful Sloth", r and "%.1f tok/s" % r[0], r and f"{r[1]} took its sweet time", r and r[2])
     r = top("input_tokens", "input_tokens>0"); add("🍔", "Biggest Appetite", r and F(r[0]) + " tokens", r and f"Largest prompt devoured in one bite ({r[1]})", r and r[2])

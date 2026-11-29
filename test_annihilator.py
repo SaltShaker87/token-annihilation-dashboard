@@ -2145,5 +2145,66 @@ class CountingAddressDisplayTests(unittest.TestCase):
 
 
 
+class LeaderboardSpeedTests(unittest.TestCase):
+    """Best tok/s is real generation speed, not a stream flushed in a few milliseconds."""
+
+    def test_best_tok_s_ignores_tiny_eval_windows(self):
+        old = ta.DB
+        tot = tuple(ta.TOT)
+        with tempfile.TemporaryDirectory() as tmp:
+            try:
+                ta.DB = os.path.join(tmp, "s.db")
+                ta.TOT[:] = [0, 0]
+                ta.init_db()
+                c = ta.db()
+                now = time.time()
+                c.executemany(
+                    "INSERT INTO requests(ts,model,endpoint,input_tokens,output_tokens,duration_s,eval_s,status,source) VALUES(?,?,?,?,?,?,?,?,?)",
+                    [
+                        # Burst-flushed stream: 47 tokens in 2.5 ms would be ~18,800 tok/s if accepted.
+                        (now - 50, "qwen3.8-flash-next", "/v1/chat/completions", 51387, 47, 35.3, 0.0025, 200, "vllm"),
+                        # Real generation: 80 tokens in 0.40 s = 200 tok/s.
+                        (now - 40, "qwen3.8-flash-next", "/v1/chat/completions", 1000, 80, 1.2, 0.40, 200, "vllm"),
+                        # Just under the 0.25 s floor: 100 tokens in 0.249 s must not set the record.
+                        (now - 35, "qwen3.8-flash-next", "/v1/chat/completions", 1000, 100, 1.0, 0.249, 200, "vllm"),
+                        # DeepSeek burst: 129 tokens in 0.18 s would be ~699 tok/s if accepted.
+                        (now - 30, "deepseek-ai/DeepSeek-V4.1-Flash-1017", "/v1/chat/completions", 17635, 129, 14.4, 0.18, 200, "vllm"),
+                        # Real DeepSeek generation: 90 tokens in 1.0 s = 90 tok/s.
+                        (now - 20, "deepseek-ai/DeepSeek-V4.1-Flash-1017", "/v1/chat/completions", 2000, 90, 2.0, 1.0, 200, "vllm"),
+                        # A long single completion still owns Biggest out; /metrics must not invent a speed record (no eval_s).
+                        (now - 10, "qwen3.8-flash-next", "/v1/chat/completions", 54921, 800, 20.0, 16.0, 200, "vllm"),
+                        (now - 5, "qwen3.8-flash-next", "/metrics", 0, 200, None, None, 200, "vllm"),
+                    ],
+                )
+                c.commit()
+                c.close()
+                stats = ta.api_stats()
+                board = {m["model"]: m for m in stats["leaderboard"]}
+                qwen = board["qwen3.8-flash-next"]
+                deep = board["deepseek-ai/DeepSeek-V4.1-Flash-1017"]
+                self.assertAlmostEqual(qwen["best"], 200.0, places=4)
+                self.assertAlmostEqual(deep["best"], 90.0, places=4)
+                self.assertEqual(qwen["maxout"], 800)
+                self.assertEqual(deep["maxout"], 129)
+                recs = {r["title"]: r for r in stats["records"]}
+                self.assertEqual(recs["Speed Demon"]["value"], "200.0 tok/s")
+                self.assertIn("qwen3.8-flash-next", recs["Speed Demon"]["detail"])
+                # Boundary: 0.25 s exactly is eligible.
+                c = ta.db()
+                c.execute(
+                    "INSERT INTO requests(ts,model,endpoint,input_tokens,output_tokens,duration_s,eval_s,status,source) VALUES(?,?,?,?,?,?,?,?,?)",
+                    (now - 1, "qwen3.8-flash-next", "/v1/chat/completions", 100, 50, 1.0, 0.25, 200, "vllm"),
+                )
+                c.commit()
+                c.close()
+                qwen = {m["model"]: m for m in ta.api_stats()["leaderboard"]}["qwen3.8-flash-next"]
+                self.assertAlmostEqual(qwen["best"], 200.0, places=4)  # 50 / 0.25 = 200, ties the earlier real row
+            finally:
+                ta.DB = old
+                ta.TOT[:] = tot
+
+
+
+
 if __name__ == "__main__":
     unittest.main()
