@@ -549,8 +549,8 @@ console.log(JSON.stringify({shown:$('tps').textContent,cur:curTps}))""" % (json.
 
     def test_gauge_shows_aggregate_rate(self):
         # 96 tokens every 1 s = 96 tok/s total (three in-flight requests at ~32 each)
-        arrivals = [[t, t, 96] for t in range(1000, 12001, 1000)]
-        r = self.run_gauge(0, arrivals, 60, 12, win=8000, tau=2)
+        arrivals = [[t, t, 96] for t in range(1000, 30001, 1000)]
+        r = self.run_gauge(0, arrivals, 60, 30, win=25000, tau=4)
         self.assertAlmostEqual(float(r["shown"]), 96, delta=8)
 
     def test_idle_gauge_decays_to_zero(self):
@@ -630,7 +630,8 @@ class GaugeTests(unittest.TestCase):
         self.assertIn("gprimed=false", ta.PAGE)
 
     def test_live_needle_uses_a_short_window(self):
-        self.assertIn("const WIN=8000,", ta.PAGE)
+        self.assertIn("const WIN=25000,", ta.PAGE)
+        self.assertIn("hist.push(curTps)", ta.PAGE)
         self.assertIn("id=tpsCap", ta.PAGE)
         self.assertIn("in flight", ta.PAGE)
 
@@ -2088,13 +2089,18 @@ class UsageAndMetricsTests(unittest.TestCase):
             ta._metrics_text = real
             ta.PORT_SAVED.clear(); ta.PORT_SAVED.update(saved[0]); ta.RUNTIMES[:] = saved[1]
 
+    def _gout_save(self):
+        return (list(ta.RUNTIMES), dict(ta.PORT_SAVED), ta.LIVE_GOUT[0], dict(ta.GOUT_BASE),
+                dict(ta.GOUT_FINISHED), list(ta.GOUT_METERED), dict(ta.GOUT_FAIL), ta.DB, tuple(ta.TOT))
+
     def _gout_restore(self, saved, real_metrics):
         ta._metrics_text = real_metrics
-        rts, ports, gout, base, metered, fail, db, tot = saved
+        rts, ports, gout, base, finished, metered, fail, db, tot = saved
         ta.RUNTIMES[:] = rts
         ta.PORT_SAVED.clear(); ta.PORT_SAVED.update(ports)
         ta.LIVE_GOUT[0] = gout
         ta.GOUT_BASE.clear(); ta.GOUT_BASE.update(base)
+        ta.GOUT_FINISHED.clear(); ta.GOUT_FINISHED.update(finished)
         ta.GOUT_METERED[:] = metered
         ta.GOUT_FAIL.clear(); ta.GOUT_FAIL.update(fail)
         ta.DB = db; ta.TOT[:] = tot
@@ -2106,8 +2112,7 @@ class UsageAndMetricsTests(unittest.TestCase):
             ("10.20.0.2", 8888): "vllm:prompt_tokens_total 1\nvllm:generation_tokens_total 20\n",
         }
         real = ta._metrics_text
-        saved = (list(ta.RUNTIMES), dict(ta.PORT_SAVED), ta.LIVE_GOUT[0], dict(ta.GOUT_BASE),
-                 list(ta.GOUT_METERED), dict(ta.GOUT_FAIL), ta.DB, tuple(ta.TOT))
+        saved = self._gout_save()
         tmp = tempfile.mkdtemp(prefix="gout-")
         ta.DB = os.path.join(tmp, "s.db"); ta.init_db()
         ta._metrics_text = lambda h, p: texts.get((h, int(p)))
@@ -2135,11 +2140,62 @@ class UsageAndMetricsTests(unittest.TestCase):
         finally:
             self._gout_restore(saved, real)
 
+    def test_generation_progress_adds_the_running_gauge(self):
+        text = "\n".join([
+            "tensorfold:prompt_tokens_total 10",
+            "tensorfold:generation_tokens_total 100",
+            "tensorfold:generation_tokens_running 50",
+        ])
+        self.assertEqual(ta.generation_total(text), 100)
+        self.assertEqual(ta.generation_running(text), 50)
+        self.assertEqual(ta.generation_progress(text), (100, 150))
+        no_run = "tensorfold:prompt_tokens_total 10\ntensorfold:generation_tokens_total 100\n"
+        self.assertEqual(ta.generation_running(no_run), 0)
+        self.assertEqual(ta.generation_progress(no_run), (100, 100))
+
+    def test_live_gen_tick_counts_in_flight_tokens_without_a_finish_spike(self):
+        # total stays put while running grows; when the request finishes, total jumps
+        # and running drops by the same amount, so progress should not spike.
+        texts = {("10.20.0.3", 8888): "tensorfold:prompt_tokens_total 10\ntensorfold:generation_tokens_total 100\ntensorfold:generation_tokens_running 20\n"}
+        real = ta._metrics_text
+        saved = self._gout_save()
+        tmp = tempfile.mkdtemp(prefix="gout-run-")
+        ta.DB = os.path.join(tmp, "s.db"); ta.init_db()
+        ta._metrics_text = lambda h, p: texts.get((h, int(p)))
+        ta.PORT_SAVED.clear(); ta.PORT_SAVED.update({"auto": True, "ignore": [], "manual": [], "listen": {}})
+        ta.RUNTIMES[:] = [{"src": "tensorfold", "listen": 8889, "up": ("10.20.0.3", 8888), "started": True, "how": "env"}]
+        ta.LIVE_GOUT[0] = 0; ta.GOUT_BASE.clear(); ta.GOUT_FINISHED.clear(); ta.GOUT_METERED[:] = []; ta.GOUT_FAIL.clear()
+        try:
+            self.assertEqual(ta.live_gen_tick(now=1), 0)   # baseline at 100+20
+            texts[("10.20.0.3", 8888)] = "tensorfold:prompt_tokens_total 10\ntensorfold:generation_tokens_total 100\ntensorfold:generation_tokens_running 110\n"
+            self.assertEqual(ta.live_gen_tick(now=2), 90)  # in-flight tokens count immediately
+            self.assertEqual(ta.LIVE_GOUT[0], 90)
+            # request finishes: +90 on the finished counter, running drops by 90 → progress stays 210, no spike
+            texts[("10.20.0.3", 8888)] = "tensorfold:prompt_tokens_total 10\ntensorfold:generation_tokens_total 190\ntensorfold:generation_tokens_running 20\n"
+            self.assertEqual(ta.live_gen_tick(now=3), 0)
+            self.assertEqual(ta.LIVE_GOUT[0], 90)
+            # running drops a moment before total catches up: clamp, no negative, no later spike
+            texts[("10.20.0.3", 8888)] = "tensorfold:prompt_tokens_total 10\ntensorfold:generation_tokens_total 190\ntensorfold:generation_tokens_running 5\n"
+            self.assertEqual(ta.live_gen_tick(now=4), 0)
+            self.assertEqual(ta.LIVE_GOUT[0], 90)
+            texts[("10.20.0.3", 8888)] = "tensorfold:prompt_tokens_total 10\ntensorfold:generation_tokens_total 190\ntensorfold:generation_tokens_running 25\n"
+            self.assertEqual(ta.live_gen_tick(now=5), 5)   # only the new tokens past the 210 baseline
+            self.assertEqual(ta.LIVE_GOUT[0], 95)
+            # finished counter reset is a new baseline, not a huge negative or rebound
+            texts[("10.20.0.3", 8888)] = "tensorfold:prompt_tokens_total 0\ntensorfold:generation_tokens_total 5\ntensorfold:generation_tokens_running 0\n"
+            self.assertEqual(ta.live_gen_tick(now=6), 0)
+            self.assertEqual(ta.LIVE_GOUT[0], 95)
+            texts[("10.20.0.3", 8888)] = "tensorfold:prompt_tokens_total 0\ntensorfold:generation_tokens_total 15\ntensorfold:generation_tokens_running 2\n"
+            self.assertEqual(ta.live_gen_tick(now=7), 12)
+            self.assertEqual(ta.LIVE_GOUT[0], 107)
+            self.assertEqual(sqlite3.connect(ta.DB).execute("SELECT COUNT(*) FROM requests").fetchone()[0], 0)
+        finally:
+            self._gout_restore(saved, real)
+
     def test_ignored_port_is_not_read_for_live_gen(self):
         calls = []
         real = ta._metrics_text
-        saved = (list(ta.RUNTIMES), dict(ta.PORT_SAVED), ta.LIVE_GOUT[0], dict(ta.GOUT_BASE),
-                 list(ta.GOUT_METERED), dict(ta.GOUT_FAIL), ta.DB, tuple(ta.TOT))
+        saved = self._gout_save()
         ta._metrics_text = lambda h, p: calls.append(p) or None
         try:
             ta.PORT_SAVED.clear(); ta.PORT_SAVED.update({"auto": True, "ignore": [3000], "manual": [], "listen": {}})

@@ -959,7 +959,8 @@ METRIC_CARRY = {}   # (host, port) -> [input, output] the proxy logged that the 
 PROXIED = {}        # (host, port) -> [input, output] logged by the counting address since the last read
 NO_METRICS = {}     # (host, port) -> time we last looked and found no counter
 LIVE_GOUT = [0]     # cumulative generation tokens observed for the live gauge (not a database count)
-GOUT_BASE = {}      # (host, port) -> last generation total
+GOUT_BASE = {}      # (host, port) -> last progress (finished + in-flight running)
+GOUT_FINISHED = {}  # (host, port) -> last finished generation counter (reset detection)
 GOUT_METERED = []   # source labels whose counters are feeding LIVE_GOUT
 GOUT_FAIL = {}      # (host, port) -> time a live scrape last failed
 GOUT_LOCK = threading.Lock()
@@ -1095,6 +1096,42 @@ def generation_total(text):
         return None
     return sum(gen for _prompt, gen in totals.values())
 
+# In-flight generation gauges. TensorFold (and similar) only increment
+# generation_tokens_total when a request finishes; the running gauge holds
+# tokens already produced by requests that are still in flight.
+RUNNING_GAUGES = ("tensorfold:generation_tokens_running",)
+
+def generation_running(text):
+    """In-flight generation tokens from a gauge, if the engine exposes one. Else 0."""
+    if not text:
+        return 0
+    acc = 0.0
+    found = False
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = PROM_LINE.match(line)
+        if not m or m.group(1) not in RUNNING_GAUGES:
+            continue
+        try:
+            acc += float(m.group(3))
+            found = True
+        except ValueError:
+            continue
+    return int(round(acc)) if found else 0
+
+def generation_progress(text):
+    """Finished generation tokens plus in-flight tokens when a running gauge exists.
+
+    Live rate only; database rows still use the finished counters alone.
+    Returns (finished, progress) or None when there is no generation counter.
+    """
+    finished = generation_total(text)
+    if finished is None:
+        return None
+    return finished, finished + generation_running(text)
+
 def gout_state():
     """Snapshot for the SSE feed: cumulative generation tokens, and the sources those counters cover."""
     with GOUT_LOCK:
@@ -1124,28 +1161,38 @@ def live_gen_tick(now=None):
             continue
         label = SOURCE_LABELS.get(rt.get("src"), rt.get("src"))
         if key in found:
-            if label and label not in found[key][1]:
-                found[key][1].append(label)
+            if label and label not in found[key][2]:
+                found[key][2].append(label)
             continue
         if key in GOUT_FAIL and now - GOUT_FAIL[key] < GOUT_FAIL_FOR:
             continue
         text = _metrics_text(host, port)
-        gen = generation_total(text) if text else None
-        if gen is None:
+        prog = generation_progress(text) if text else None
+        if prog is None:
             GOUT_FAIL[key] = now
             continue
         GOUT_FAIL.pop(key, None)
-        found[key] = (gen, [label] if label else [])
+        finished, progress = prog
+        found[key] = (finished, progress, [label] if label else [])
     delta = 0
     with GOUT_LOCK:
         labels = []
-        for key, (gen, labs) in found.items():
+        for key, (finished, progress, labs) in found.items():
             prev = GOUT_BASE.get(key)
-            GOUT_BASE[key] = gen
+            prev_fin = GOUT_FINISHED.get(key)
             labels.extend(labs)
-            if prev is None or gen < prev:
+            # First reading, or the finished counter went backwards: a new baseline, not a spike.
+            if prev is None or (prev_fin is not None and finished < prev_fin):
+                GOUT_BASE[key] = progress
+                GOUT_FINISHED[key] = finished
                 continue
-            delta += gen - prev
+            GOUT_FINISHED[key] = finished
+            if progress < prev:
+                # Running dropped a moment before the finished counter caught up. Keep the
+                # baseline so the recovery is not counted as a burst, and do not go negative.
+                continue
+            delta += progress - prev
+            GOUT_BASE[key] = progress
         LIVE_GOUT[0] += delta
         if found:
             seen = []
@@ -1821,7 +1868,7 @@ document.querySelectorAll('#seg button').forEach(b=>b.onclick=()=>setRange(+b.da
 renderAll();setRange(rDays,rDays!=0);
 // state from SSE
 let curTps=0,hist=Array(60).fill(0),secOut=0,prevEst=0,arr=[],primed=false,prevGout=0,gprimed=false,metered=new Set();   // primed/gprimed: false until the first SSE message after (re)connect sets the baseline   // arr: [start, end, tokens] for the gauge
-const WIN=8000,T0=performance.now(),TAU=2;let seeded=false;   // needle = aggregate output tok/s over a short trailing window, so overlapping requests read as a total. The sparkline is still the last 60 one-second buckets.
+const WIN=25000,T0=performance.now(),TAU=4;let seeded=false;   // needle = 25 s running average of aggregate output tok/s (finished + in-flight running, when the engine exposes it). The sparkline plots that same smoothed series.
 // Header robot: one image. The idle still is frame 0 of the animated webp. Swap only when the state changes, so an SSE tick does not restart the loop.
 const MASCOT_IDLE='static/mascot-idle.webp',MASCOT_ANIM='static/mascot-inhale.webp';
 let mascotOn=false,mascotHold=0;
@@ -1882,7 +1929,7 @@ let last=performance.now(),lastSec=last,running=!document.hidden;
 function winTok(a,t,lo){let n=0;for(const[s,e,r]of a){if(e<=lo)continue;n+=e>s?r*Math.max(0,Math.min(e,t)-Math.max(s,lo))/(e-s):r}return n}
 function frame(t){if(!running)return;const gap=(t-last)/1000,dt=Math.min(.2,gap);last=t;
  // tokens/sec over the REAL elapsed time: rAF can be throttled to well under 1 fps, so a "1 s" bucket may span many seconds
- if(t-lastSec>=1000){const el=(t-lastSec)/1000;lastSec=t;hist.push(secOut/el);hist.shift();secOut=0;const m=Math.max(1,...hist);$('spk').setAttribute('points',hist.map((v,i)=>`${i*4},${38-v/m*34}`).join(' '))}
+ if(t-lastSec>=1000){const el=(t-lastSec)/1000;lastSec=t;hist.push(curTps);hist.shift();secOut=0;const m=Math.max(1,...hist);$('spk').setAttribute('points',hist.map((v,i)=>`${i*4},${38-v/m*34}`).join(' '))}
  // Rate over a trailing wall-clock window, not the last 1 s bucket or "is a stream open right now": SSE ticks land unevenly
  // in buckets and back-to-back requests leave brief no-stream gaps, which made the target flip to 0 and back (the sweep).
  arr=arr.filter(x=>x[1]>t-WIN);   // finish times are not in order (a long request can end after a short one), so filter instead of shift
