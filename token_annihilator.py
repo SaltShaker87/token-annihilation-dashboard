@@ -949,6 +949,7 @@ def scan_once(ports=None):
 COUNTER_PAIRS = (
     ("sglang:prompt_tokens_total", "sglang:generation_tokens_total"),
     ("vllm:prompt_tokens_total", "vllm:generation_tokens_total"),
+    ("tensorfold:prompt_tokens_total", "tensorfold:generation_tokens_total"),
     ("llamacpp:prompt_tokens_total", "llamacpp:tokens_predicted_total"),
 )
 METRIC_KINDS = {"sglang", "vllm", "llamacpp", "maya", "openai", "tensorfold"}
@@ -957,6 +958,12 @@ METRIC_BASE = {}    # (host, port) -> {model: (prompt_total, generation_total)}
 METRIC_CARRY = {}   # (host, port) -> [input, output] the proxy logged that the counter has not caught up to
 PROXIED = {}        # (host, port) -> [input, output] logged by the counting address since the last read
 NO_METRICS = {}     # (host, port) -> time we last looked and found no counter
+LIVE_GOUT = [0]     # cumulative generation tokens observed for the live gauge (not a database count)
+GOUT_BASE = {}      # (host, port) -> last generation total
+GOUT_METERED = []   # source labels whose counters are feeding LIVE_GOUT
+GOUT_FAIL = {}      # (host, port) -> time a live scrape last failed
+GOUT_LOCK = threading.Lock()
+GOUT_FAIL_FOR = 30  # seconds to wait before retrying a silent /metrics endpoint
 
 def note_proxied(host, port, inp, out):
     """Remember tokens the counting address already wrote down, so a server counter does not count them again."""
@@ -1080,6 +1087,81 @@ def metrics_pass():
                 rt["metrics"] = True
         except Exception as e:
             print("metrics read error:", e, file=sys.stderr, flush=True)
+
+def generation_total(text):
+    """Sum generation tokens across models in one /metrics body. None when there is no counter."""
+    totals = parse_prom_counters(text)
+    if not totals:
+        return None
+    return sum(gen for _prompt, gen in totals.values())
+
+def gout_state():
+    """Snapshot for the SSE feed: cumulative generation tokens, and the sources those counters cover."""
+    with GOUT_LOCK:
+        return LIVE_GOUT[0], list(GOUT_METERED)
+
+def live_gen_tick(now=None):
+    """Add every counted server's generation-counter growth since the last tick to LIVE_GOUT.
+
+    This is the live 'rate of extermination' total: output tokens across all in-flight
+    requests on all engines, including traffic that never streamed through the proxy.
+    The first reading and a counter reset are baselines, not spikes. Does not write
+    the database (metrics_pass still owns /metrics rows and proxy credit).
+    """
+    now = time.time() if now is None else now
+    quiet = configured_ignore()
+    found = {}   # (host, port) -> (generation total, [source labels])
+    for rt in list(RUNTIMES):
+        if not rt.get("started") or not rt.get("up"):
+            continue
+        if rt.get("src") not in METRIC_KINDS and not rt.get("metrics"):
+            continue
+        host, port = rt["up"]
+        if port is None:
+            continue
+        key = (host, int(port))
+        if int(port) in quiet:
+            continue
+        label = SOURCE_LABELS.get(rt.get("src"), rt.get("src"))
+        if key in found:
+            if label and label not in found[key][1]:
+                found[key][1].append(label)
+            continue
+        if key in GOUT_FAIL and now - GOUT_FAIL[key] < GOUT_FAIL_FOR:
+            continue
+        text = _metrics_text(host, port)
+        gen = generation_total(text) if text else None
+        if gen is None:
+            GOUT_FAIL[key] = now
+            continue
+        GOUT_FAIL.pop(key, None)
+        found[key] = (gen, [label] if label else [])
+    delta = 0
+    with GOUT_LOCK:
+        labels = []
+        for key, (gen, labs) in found.items():
+            prev = GOUT_BASE.get(key)
+            GOUT_BASE[key] = gen
+            labels.extend(labs)
+            if prev is None or gen < prev:
+                continue
+            delta += gen - prev
+        LIVE_GOUT[0] += delta
+        if found:
+            seen = []
+            for lab in labels:
+                if lab not in seen:
+                    seen.append(lab)
+            GOUT_METERED[:] = seen
+        return delta
+
+def gout_loop():
+    while True:
+        try:
+            live_gen_tick()
+        except Exception as e:
+            print("live rate metrics error:", e, file=sys.stderr, flush=True)
+        time.sleep(1)
 
 def watch_loop():
     tick = 0
@@ -1359,23 +1441,25 @@ class Dash(http.server.BaseHTTPRequestHandler):
         self.close_connection = True
         CLIENTS[0] += 1
         try:
-            last_ver, last_send = -1, 0.0
+            last_ver, last_send, last_gout = -1, 0.0, None
             _, done = live_state()
             seen = done[-1][0] if done else 0
             self.wfile.write(b"retry: 5000\n: hello\n\n"); self.wfile.flush()
             while True:
                 time.sleep(0.25)                      # throttle: at most ~4 events/sec
                 now = time.time()
-                if LIVE_VER[0] != last_ver:
-                    last_ver = LIVE_VER[0]
+                gout, gauged = gout_state()
+                changed = LIVE_VER[0] != last_ver
+                if changed or gout != last_gout or LIVE:
                     streams, done = live_state()
-                    fin = [x for v, x in done if v > seen]
-                    if done: seen = max(seen, done[-1][0])
-                    msg = json.dumps({"streams": streams, "done": fin})
+                    fin = []
+                    if changed:
+                        last_ver = LIVE_VER[0]
+                        fin = [x for v, x in done if v > seen]
+                        if done: seen = max(seen, done[-1][0])
+                    msg = json.dumps({"streams": streams, "done": fin, "gout": gout, "metered": gauged})
                     self.wfile.write(b"data: " + msg.encode() + b"\n\n"); self.wfile.flush(); last_send = now
-                elif LIVE:                            # keep elapsed ticking while streaming
-                    streams, _ = live_state()
-                    self.wfile.write(b"data: " + json.dumps({"streams": streams, "done": []}).encode() + b"\n\n"); self.wfile.flush(); last_send = now
+                    last_gout = gout
                 elif now - last_send > 15:
                     self.wfile.write(b": keepalive\n\n"); self.wfile.flush(); last_send = now
         except Exception:
@@ -1470,7 +1554,7 @@ dialog{background:#14171d;color:#e6e6e6;border:1px solid var(--g);border-radius:
 <div class="row r1">
  <div class=card id=odoCard><h2 id=odoH>Tokens obliterated (all time, forever, no refunds)</h2><div class=odo id=odo></div><div class=words id=odoWords></div><div class=muted id=odoSub></div><div class=muted id=nextMs style="color:#9fd14a"></div>
   <div class=lbl id=rngLbl style="margin-top:14px;color:#9fd14a"></div><div class=grid style="margin-top:6px"><div><div class=lbl>Prompts devoured (input)</div><div class=med id=tin></div></div><div><div class=lbl>Vocabulary purged (output)</div><div class=med id=tout></div></div><div><div class=lbl>Lineages erased (requests)</div><div class=med id=nreq></div></div><div><div class=lbl>Avg extermination speed</div><div class=med id=avg></div></div></div></div>
- <div class=card><h2>Rate of extermination, right now</h2><svg viewBox="0 0 200 120" width=100%><path d="M20 105 A80 80 0 0 1 180 105" stroke="#232833" stroke-width=14 fill=none stroke-linecap=round /><path id=arc d="M20 105 A80 80 0 0 1 180 105" stroke="#76B900" stroke-width=14 fill=none stroke-linecap=round pathLength=100 stroke-dasharray="0 100"/><text x=100 y=92 text-anchor=middle font-size=30 font-weight=700 fill="#76B900" id=tps>0.0</text><text x=100 y=112 text-anchor=middle class=ct style="font-size:11px">tokens / sec (live estimate)</text></svg>
+ <div class=card><h2>Rate of extermination, right now</h2><svg viewBox="0 0 200 120" width=100%><path d="M20 105 A80 80 0 0 1 180 105" stroke="#232833" stroke-width=14 fill=none stroke-linecap=round /><path id=arc d="M20 105 A80 80 0 0 1 180 105" stroke="#76B900" stroke-width=14 fill=none stroke-linecap=round pathLength=100 stroke-dasharray="0 100"/><text x=100 y=92 text-anchor=middle font-size=30 font-weight=700 fill="#76B900" id=tps>0.0</text><text x=100 y=112 text-anchor=middle class=ct style="font-size:11px" id=tpsCap>tokens / sec (live estimate)</text></svg>
   <svg viewBox="0 0 240 40" width=100% height=40 preserveAspectRatio=none><polyline id=spk fill=none stroke="#76B900" stroke-width=1.5 points=""/></svg><div class=muted>last 60 seconds of mayhem</div></div>
  <div class=card id=savCard><h2>Cloud invoices eradicated <span id=savRng style="text-transform:none;letter-spacing:0;color:#9fd14a"></span></h2><div class=big id=sav></div><div class=muted id=savSub></div><div class=kv style="margin-top:10px" id=savList></div><div class=muted style="margin-top:8px">List prices from prices.json. The cloud is in mourning.</div></div>
 </div>
@@ -1736,8 +1820,8 @@ async function refreshNow(){try{ST=await(await fetch('api/stats?days='+rDays,{ca
 document.querySelectorAll('#seg button').forEach(b=>b.onclick=()=>setRange(+b.dataset.d,true));
 renderAll();setRange(rDays,rDays!=0);
 // state from SSE
-let curTps=0,hist=Array(60).fill(0),secOut=0,prevEst=0,arr=[],primed=false;   // primed: false until the first SSE message after (re)connect sets the out_est baseline   // arr: [start, end, tokens] for the gauge
-const WIN=60000,T0=performance.now(),TAU=6;let seeded=false;   // gauge = tokens/sec over a trailing 60 s wall-clock window: batched non-streamed requests land in lumps, a 3 s window made the needle jump up and down
+let curTps=0,hist=Array(60).fill(0),secOut=0,prevEst=0,arr=[],primed=false,prevGout=0,gprimed=false,metered=new Set();   // primed/gprimed: false until the first SSE message after (re)connect sets the baseline   // arr: [start, end, tokens] for the gauge
+const WIN=8000,T0=performance.now(),TAU=2;let seeded=false;   // needle = aggregate output tok/s over a short trailing window, so overlapping requests read as a total. The sparkline is still the last 60 one-second buckets.
 // Header robot: one image. The idle still is frame 0 of the animated webp. Swap only when the state changes, so an SSE tick does not restart the loop.
 const MASCOT_IDLE='static/mascot-idle.webp',MASCOT_ANIM='static/mascot-inhale.webp';
 let mascotOn=false,mascotHold=0;
@@ -1759,6 +1843,11 @@ function mascotSync(){
  if(matchMedia('(prefers-reduced-motion: reduce)').matches){mascotIdle(true);return}
  streams.length?mascotPlay():mascotIdle(false)}
 function onMsg(m){streams=m.streams||[];
+ if(Array.isArray(m.metered))metered=new Set(m.metered);
+ const t=performance.now();
+ // gout is the running total of generation-counter deltas across every engine that publishes one.
+ // first value after (re)connect is a baseline only, same as out_est, so a mid-spree refresh does not spike the needle.
+ if(m.gout!=null){const dg=gprimed?Math.max(0,m.gout-prevGout):0;gprimed=true;prevGout=m.gout;if(dg){arr.push([t,t,dg]);secOut+=dg}}
  for(const f of (m.done||[])){tin+=f.in;tout+=f.out;nreq++;if(f.eval_s&&f.out){evOut+=f.out;evS+=f.eval_s;RG.ev_out+=f.out;RG.ev_s+=f.eval_s}RG.tin+=f.in;RG.tout+=f.out;RG.nreq++;T.t+=f.in+f.out;
   const dd=D.days.find(x=>x[0]==D.today);if(dd){dd[1]+=f.in;dd[2]+=f.out}else D.days.unshift([D.today,f.in,f.out]);
   if(ST.trip){ST.trip.tin+=f.in;ST.trip.tout+=f.out;ST.trip.n++;if(f.eval_s&&f.out){ST.trip.ev_out+=f.out;ST.trip.ev_s+=f.eval_s}}
@@ -1766,12 +1855,15 @@ function onMsg(m){streams=m.streams||[];
   // non-streamed requests (aider, most /v1 clients) show out_est 0 the whole time, so their tokens only exist here:
   // count whatever the stream estimate did not already deliver as an arrival, or the gauge reads 0 while the total climbs
   // spread them over the request's own duration (start to finish) instead of one spike at completion
-  if(primed){const r=Math.max(0,(f.out||0)-(f.est||0));if(r){const t=performance.now();arr.push([t-Math.max(0,f.dur||0)*1000,t,r]);secOut+=r}}
+  // skip when this source is already in the generation-counter total, or the same tokens would count twice
+  if(primed&&!metered.has(f.src)){const r=Math.max(0,(f.out||0)-(f.est||0));if(r){arr.push([t-Math.max(0,f.dur||0)*1000,t,r]);secOut+=r}}
   showDone(f)}
  if(m.done&&m.done.length){tables();renderTrip();nextMilestone();refreshSoon();if(T.t>mx){mx=T.t;paint()}}
- const e=streams.reduce((a,s)=>a+s.out_est,0),de=primed?Math.max(0,e-prevEst):0;primed=true;secOut+=de;   // the first message carries every token the open streams produced BEFORE this page connected; counting it as a 3 s arrival spiked the gauge (80 then settling at 30)
- if(de){const t=performance.now();arr.push([t,t,de])}prevEst=streams.length?e:0;est=e;
+ // out_est counts proxy SSE events, not tokens, and is already inside gout for metered engines
+ const e=streams.reduce((a,s)=>metered.has(s.src)?a:a+s.out_est,0),de=primed?Math.max(0,e-prevEst):0;primed=true;secOut+=de;   // the first message carries every token the open streams produced BEFORE this page connected; counting it as a 3 s arrival spiked the gauge (80 then settling at 30)
+ if(de){arr.push([t,t,de])}prevEst=streams.some(s=>!metered.has(s.src))?e:0;est=streams.reduce((a,s)=>a+(s.out_est||0),0);
  if(streams.length){const s=streams[streams.length-1];$('now').classList.remove('off','breathe');$('nowH').textContent=streams.length>1?`Now annihilating (${streams.length} at once!)`:'Now annihilating';$('nm').innerHTML=esc(s.model||'?')+(s.src?` <span class=lbs>on ${esc(s.src)}</span>`:'');$('ni').textContent='counting...';$('no').textContent=s.wait?'waiting for the full answer...':'~'+fmt(s.out_est);$('ne').textContent=s.elapsed.toFixed(1)+' s';$('idle').textContent=''}
+ const cap=streams.length?`tokens / sec · ${streams.length} in flight`:'tokens / sec (live estimate)';if($('tpsCap')&&$('tpsCap').textContent!==cap)$('tpsCap').textContent=cap;
  draw();mascotSync()}
 function showDone(f){$('nowH').textContent='Last annihilation complete';$('nm').innerHTML=esc(f.model||'?')+(f.src?` <span class=lbs>on ${esc(f.src)}</span>`:'');$('ni').textContent=fmt(f.in);$('no').textContent=fmt(f.out);$('ne').textContent=f.dur.toFixed(1)+' s';
  if(!matchMedia('(prefers-reduced-motion: reduce)').matches&&!document.hidden){const c=$('now'),p=$('pulse');p.classList.remove('go');void p.offsetWidth;p.classList.add('go');for(let i=0;i<14;i++){const s=document.createElement('i');s.className='spark';const a=i/14*6.28;s.style.left='85%';s.style.top='50%';s.style.setProperty('--dx',Math.cos(a)*60+'px');s.style.setProperty('--dy',Math.sin(a)*40+'px');c.appendChild(s);setTimeout(()=>s.remove(),850)}}}
@@ -1806,7 +1898,7 @@ setInterval(()=>{if(!streams.length&&!document.hidden)$('idle').textContent=IDLE
 setInterval(()=>{if(!document.hidden)refreshNow()},60000);   // keeps runtime chips and "last seen" honest when idle
 // SSE with 60s full-refresh fallback
 let fb=null;function connect(){const es=new EventSource('events');
- es.onopen=()=>{primed=false;$('conn').textContent='Live: extinction feed connected';$('conn').classList.remove('off');if(fb){clearTimeout(fb);fb=null}};
+ es.onopen=()=>{primed=false;gprimed=false;$('conn').textContent='Live: extinction feed connected';$('conn').classList.remove('off');if(fb){clearTimeout(fb);fb=null}};
  es.onmessage=e=>{try{onMsg(JSON.parse(e.data))}catch(_){}};
  es.onerror=()=>{$('conn').textContent='Feed lost. Refreshing every 60s like a caveman';$('conn').classList.add('off');mascotIdle(true);if(!fb)fb=setTimeout(()=>location.reload(),60000)}}
 if(window.EventSource)connect();else setTimeout(()=>location.reload(),60000);
@@ -2695,6 +2787,7 @@ if __name__ == "__main__":
         start_proxy(Proxy, Proxy.SRC, PROXY_PORT, (UP_HOST, UP_PORT), how="ollama")
     apply_port_config()
     threading.Thread(target=watch_loop, daemon=True).start()
+    threading.Thread(target=gout_loop, daemon=True).start()
     DASH_SERVER = TS((DASH_BIND, DASH_PORT), Dash)
     try:
         DASH_SERVER.serve_forever()
