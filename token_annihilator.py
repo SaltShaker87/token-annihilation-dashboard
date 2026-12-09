@@ -405,7 +405,7 @@ class Proxy(http.server.BaseHTTPRequestHandler):
                 if j.get("stream") is False or (j.get("stream") is None and not path.startswith("/api/")):
                     with LIVE_LOCK:
                         _rid[0] += 1; rid = _rid[0]
-                        LIVE[rid] = {"model": j.get("model"), "endpoint": path, "out_est": 0, "t0": t0, "src": self.SRC, "wait": True}; live_bump()
+                        LIVE[rid] = {"model": j.get("model"), "endpoint": path, "out_est": 0, "t0": t0, "src": self.SRC, "wait": True, "up": (self.UPH, self.UPP)}; live_bump()
             except Exception: rid = None
         try:
             up.request(self.command, self.path, body=body, headers=hdrs)
@@ -431,7 +431,7 @@ class Proxy(http.server.BaseHTTPRequestHandler):
                 if rid is None:
                     with LIVE_LOCK:
                         _rid[0] += 1; rid = _rid[0]
-                        LIVE[rid] = {"model": m, "endpoint": path, "out_est": 0, "t0": t0, "src": src}; live_bump()
+                        LIVE[rid] = {"model": m, "endpoint": path, "out_est": 0, "t0": t0, "src": src, "up": (self.UPH, self.UPP)}; live_bump()
             except Exception: pass
         try:
             while True:
@@ -462,7 +462,7 @@ class Proxy(http.server.BaseHTTPRequestHandler):
                 new_ms = log_row(ts=t0, model=model, endpoint=path, inp=inp, out=out, dur=time.time() - t0, eval_s=eval_s, status=r.status, source=src)
                 with LIVE_LOCK:
                     est = (LIVE.pop(rid, None) or {}).get("out_est", 0); live_bump()   # tokens the gauge already saw stream in
-                    DONE.append((LIVE_VER[0], {"model": model, "endpoint": path, "in": inp or 0, "out": out or 0, "est": est, "dur": round(time.time() - t0, 2), "eval_s": eval_s, "src": src, "ms": new_ms}))
+                    DONE.append((LIVE_VER[0], {"model": model, "name": real_model((self.UPH, self.UPP), model), "endpoint": path, "in": inp or 0, "out": out or 0, "est": est, "dur": round(time.time() - t0, 2), "eval_s": eval_s, "src": src, "ms": new_ms}))
                     del DONE[:-20]
             except Exception as e: print("parse error:", e, file=sys.stderr)
             finally:
@@ -1373,7 +1373,7 @@ def stats(c, since=None):
     # "sched": on the current schedule. Older, denser milestones stay in the table (never deleted) but are not badges or popups.
     ms = [{"key": k, "kind": kd, "value": v, "reached_ts": rt, "acked": at is not None, "sched": int(v) in sched.get(kd, ())} for k, kd, v, rt, at in rows]
     return {"records": R, "leaderboard": board(W) if since else L, "rng": rng, "sources": sources, "trip": trip, "trips": hist[:12], "milestones": ms, "ms_cfg": MS_CFG,
-            "runtimes": runtimes_info(c), "uncounted": uncounted_servers()}
+            "runtimes": runtimes_info(c), "uncounted": uncounted_servers(), "models_now": models_now(c)}
 
 def page_data():
     c = db(); q = lambda s, *a: c.execute(s, a).fetchall()
@@ -1410,10 +1410,65 @@ def page():
     d = page_data()
     return PAGE.replace("__DATA__", json.dumps(d).replace("</", "<\\/"))
 
+# ===== Which model is really running =====
+# A server can be started under another model's name (an alias) so existing programs keep working. Then
+# /v1/models and the "model" in every request name the wrong model. An optional read-only JSON endpoint can say
+# what is really running behind each upstream address:
+#   {"engines": [{"host": "10.20.0.3", "port": 8888, "model": "Ergo 1.1T"}, {"host": "10.20.0.2", "port": 8888, "model": null}]}
+# "model": null (or an address that is not listed) means nothing is loaded there. MODEL_IDENTITY_URL points at it.
+# The default is the Spark Monitor hub on this machine, which reads what is running on each node; a machine without it
+# just keeps showing the model names from the requests. MODEL_IDENTITY_URL= (empty) turns it off. Only ever a GET.
+IDENTITY_URL = os.environ.get("MODEL_IDENTITY_URL", "http://127.0.0.1:11481/api/engines").strip()
+IDENTITY = {"t": 0.0, "map": {}}   # "host:port" -> label or None; t = last good refresh
+IDENTITY_FRESH = 90.0              # seconds a refresh is trusted before falling back to the request's own model name
+
+def fetch_identity(url=None, timeout=1.5):
+    """GET the engine list. Returns {"host:port": label-or-None}, or None when it can't be read."""
+    url = IDENTITY_URL if url is None else url
+    if not url: return None
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"Accept": "application/json"}), timeout=timeout) as r:
+            o = json.loads(r.read(262144))
+        out = {}
+        for e in o["engines"]:
+            m = e.get("model")
+            out["%s:%s" % (e["host"], int(e["port"]))] = (str(m).strip() or None) if m else None
+        return out
+    except Exception:
+        return None
+
+def identity_loop():
+    while True:
+        m = fetch_identity()
+        if m is not None: IDENTITY["map"], IDENTITY["t"] = m, time.time()
+        time.sleep(10)
+
+def identity_fresh(now=None):
+    return bool(IDENTITY["t"]) and (time.time() if now is None else now) - IDENTITY["t"] <= IDENTITY_FRESH
+
+def real_model(up, alias):
+    """The model really running behind upstream (host, port), else the name the request used."""
+    try:
+        if up and identity_fresh():
+            lab = IDENTITY["map"].get("%s:%s" % (up[0], int(up[1])))
+            if lab: return lab
+    except Exception: pass
+    return alias
+
+def models_now(c):
+    """What the idle card shows, so the Model field always has a name. src: running | none | last"""
+    if identity_fresh():
+        names = []
+        for lab in IDENTITY["map"].values():
+            if lab and lab not in names: names.append(lab)
+        return {"names": names, "src": "running" if names else "none"}
+    r = c.execute(f"SELECT model FROM requests WHERE {V} AND model IS NOT NULL AND model != '' ORDER BY ts DESC LIMIT 1").fetchone()
+    return {"names": [r[0]] if r else [], "src": "last" if r else "none"}
+
 def live_state():
     now = time.time()
     with LIVE_LOCK:
-        streams = [{"id": k, "model": v["model"], "endpoint": v["endpoint"], "out_est": v["out_est"], "elapsed": round(now - v["t0"], 1),
+        streams = [{"id": k, "model": v["model"], "name": real_model(v.get("up"), v["model"]), "endpoint": v["endpoint"], "out_est": v["out_est"], "elapsed": round(now - v["t0"], 1),
                     "src": SOURCE_LABELS.get(v.get("src"), v.get("src")), "wait": v.get("wait", False)} for k, v in LIVE.items()]
         done = [(v, dict(x, src=SOURCE_LABELS.get(x.get("src"), x.get("src")))) for v, x in DONE]
     return streams, done
@@ -1607,7 +1662,7 @@ dialog{background:#14171d;color:#e6e6e6;border:1px solid var(--g);border-radius:
 </div>
 <div class="row r2">
  <div class="card now off breathe" id=now><div class=pulse id=pulse></div><h2 id=nowH>Now annihilating</h2>
-  <div class=kv><span>Model</span><b id=nm>–</b><span>Prompt devoured</span><b id=ni>–</b><span>Words unleashed</span><b id=no>–</b><span>Elapsed</span><b id=ne>–</b></div><div class=idle id=idle></div></div>
+  <div class=kv><span>Model</span><b id=nm>No model loaded</b><span>Prompt devoured</span><b id=ni>–</b><span>Words unleashed</span><b id=no>–</b><span>Elapsed</span><b id=ne>–</b></div><div class=idle id=idle></div></div>
  <div class=card><h2>Year of mass extinction events</h2><svg id=cal width=100%></svg><div class=legend>Mild <span id=leg></span> Apocalyptic</div></div>
 </div>
 <div class="row r3">
@@ -1909,10 +1964,12 @@ function onMsg(m){streams=m.streams||[];
  // out_est counts proxy SSE events, not tokens, and is already inside gout for metered engines
  const e=streams.reduce((a,s)=>metered.has(s.src)?a:a+s.out_est,0),de=primed?Math.max(0,e-prevEst):0;primed=true;secOut+=de;   // the first message carries every token the open streams produced BEFORE this page connected; counting it as a 3 s arrival spiked the gauge (80 then settling at 30)
  if(de){arr.push([t,t,de])}prevEst=streams.some(s=>!metered.has(s.src))?e:0;est=streams.reduce((a,s)=>a+(s.out_est||0),0);
- if(streams.length){const s=streams[streams.length-1];$('now').classList.remove('off','breathe');$('nowH').textContent=streams.length>1?`Now annihilating (${streams.length} at once!)`:'Now annihilating';$('nm').innerHTML=esc(s.model||'?')+(s.src?` <span class=lbs>on ${esc(s.src)}</span>`:'');$('ni').textContent='counting...';$('no').textContent=s.wait?'waiting for the full answer...':'~'+fmt(s.out_est);$('ne').textContent=s.elapsed.toFixed(1)+' s';$('idle').textContent=''}
+ if(streams.length){const s=streams[streams.length-1];$('now').classList.remove('off','breathe');$('nowH').textContent=streams.length>1?`Now annihilating (${streams.length} at once!)`:'Now annihilating';$('nm').innerHTML=esc(s.name||s.model||'unknown model')+(s.src?` <span class=lbs>on ${esc(s.src)}</span>`:'');$('ni').textContent='counting...';$('no').textContent=s.wait?'waiting for the full answer...':'~'+fmt(s.out_est);$('ne').textContent=s.elapsed.toFixed(1)+' s';$('idle').textContent=''}
  const cap=streams.length?`tokens / sec · ${streams.length} in flight`:'tokens / sec (live estimate)';if($('tpsCap')&&$('tpsCap').textContent!==cap)$('tpsCap').textContent=cap;
  draw();mascotSync()}
-function showDone(f){$('nowH').textContent='Last annihilation complete';$('nm').innerHTML=esc(f.model||'?')+(f.src?` <span class=lbs>on ${esc(f.src)}</span>`:'');$('ni').textContent=fmt(f.in);$('no').textContent=fmt(f.out);$('ne').textContent=f.dur.toFixed(1)+' s';
+var doneShown=false;
+function idleModel(){const m=(ST&&ST.models_now)||{names:[],src:'none'},n=m.names||[];return n.length?esc(n.join(' · '))+` <span class=lbs>${m.src==='last'?'last used':'loaded'}</span>`:'No model loaded'}
+function showDone(f){doneShown=true;$('nowH').textContent='Last annihilation complete';$('nm').innerHTML=esc(f.name||f.model||'unknown model')+(f.src?` <span class=lbs>on ${esc(f.src)}</span>`:'');$('ni').textContent=fmt(f.in);$('no').textContent=fmt(f.out);$('ne').textContent=f.dur.toFixed(1)+' s';
  if(!matchMedia('(prefers-reduced-motion: reduce)').matches&&!document.hidden){const c=$('now'),p=$('pulse');p.classList.remove('go');void p.offsetWidth;p.classList.add('go');for(let i=0;i<14;i++){const s=document.createElement('i');s.className='spark';const a=i/14*6.28;s.style.left='85%';s.style.top='50%';s.style.setProperty('--dx',Math.cos(a)*60+'px');s.style.setProperty('--dy',Math.sin(a)*40+'px');c.appendChild(s);setTimeout(()=>s.remove(),850)}}}
 function draw(){const live=streams.length>0,total=(rDays?RG.tin+RG.tout:tin+tout)+est;setOdo(total);   // window total + live increments (RG ticks on every finished request); all time = lifetime count
  $('odoSub').textContent=live?`including ~${fmt(est)} in flight (estimate until the stream finishes)`:'exact counts, straight from your inference backends';
@@ -1921,7 +1978,7 @@ function draw(){const live=streams.length>0,total=(rDays?RG.tin+RG.tout:tin+tout
  $('savList').innerHTML=D.prices.slice(1).map(p=>`<span>vs ${esc(p.label)}</span><b>${p.input_per_mtok==null?'n/a':money(cost(p,RG.tin,RG.tout))}</b>`).join('');
  const tr=$('today');tr.setAttribute('fill',shades[lvl(T.t+est)]);tr.style.filter=`drop-shadow(0 0 ${live?6:3}px #76B900)`;
  $('odoCard').classList.toggle('breathe',!live);$('savCard').classList.toggle('breathe',!live);
- if(!live){$('now').classList.add('off','breathe');if(!$('idle').textContent)$('idle').textContent=IDLE[idleI++%IDLE.length]}}
+ if(!live){$('now').classList.add('off','breathe');if(!doneShown)$('nm').innerHTML=idleModel();if(!$('idle').textContent)$('idle').textContent=IDLE[idleI++%IDLE.length]}}
 // animation loop: only gauge easing + sparkline; paused when hidden
 let last=performance.now(),lastSec=last,running=!document.hidden;
 // tokens inside [t-WIN, t]: each entry counts the share of its [start,end] span that falls in the window (instant ones count whole)
@@ -2835,6 +2892,7 @@ if __name__ == "__main__":
     apply_port_config()
     threading.Thread(target=watch_loop, daemon=True).start()
     threading.Thread(target=gout_loop, daemon=True).start()
+    if IDENTITY_URL: threading.Thread(target=identity_loop, daemon=True).start()
     DASH_SERVER = TS((DASH_BIND, DASH_PORT), Dash)
     try:
         DASH_SERVER.serve_forever()

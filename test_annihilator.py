@@ -2346,6 +2346,120 @@ class LeaderboardSpeedTests(unittest.TestCase):
                 ta.TOT[:] = tot
 
 
+class RealModelNameTests(unittest.TestCase):
+    """A server can be served under another model's alias. The card names what is really running."""
+
+    ALIAS = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+
+    def setUp(self):
+        self._saved = (dict(ta.IDENTITY), ta.IDENTITY_URL)
+        ta.IDENTITY["map"], ta.IDENTITY["t"] = {}, 0.0
+
+    def tearDown(self):
+        ta.IDENTITY.clear(); ta.IDENTITY.update(self._saved[0]); ta.IDENTITY_URL = self._saved[1]
+
+    def fresh(self, mp):
+        ta.IDENTITY["map"], ta.IDENTITY["t"] = mp, time.time()
+
+    def test_real_model_overrides_alias_per_upstream(self):
+        self.fresh({"10.20.0.3:8888": "Ergo 1.1T", "10.20.0.2:8888": None})
+        self.assertEqual(ta.real_model(("10.20.0.3", 8888), self.ALIAS), "Ergo 1.1T")
+        self.assertEqual(ta.real_model(("10.20.0.3", 8888), None), "Ergo 1.1T")   # request with no model field
+        self.assertEqual(ta.real_model(("10.20.0.2", 8888), "nemotron-x"), "nemotron-x")   # nothing loaded: keep the request's name
+        self.assertEqual(ta.real_model(("1.2.3.4", 1), "m"), "m")
+
+    def test_switching_back_follows_the_map(self):
+        self.fresh({"10.20.0.3:8888": "DeepSeek"})
+        self.assertEqual(ta.real_model(("10.20.0.3", 8888), self.ALIAS), "DeepSeek")
+        self.fresh({"10.20.0.3:8888": None, "10.20.0.2:8888": "Nemotron"})
+        self.assertEqual(ta.real_model(("10.20.0.2", 8888), self.ALIAS), "Nemotron")
+
+    def test_stale_or_missing_identity_falls_back_to_the_request_name(self):
+        ta.IDENTITY["map"], ta.IDENTITY["t"] = {"10.20.0.3:8888": "Ergo 1.1T"}, time.time() - 3600
+        self.assertEqual(ta.real_model(("10.20.0.3", 8888), self.ALIAS), self.ALIAS)
+        self.assertEqual(ta.real_model(None, "m"), "m")
+
+    def _db(self, tmp, rows=()):
+        ta.DB = os.path.join(tmp, "s.db"); ta.TOT[:] = [0, 0]; ta.init_db()
+        c = ta.db()
+        c.executemany("INSERT INTO requests(ts,model,endpoint,input_tokens,output_tokens,duration_s,eval_s,status,source) VALUES(?,?,?,?,?,?,?,?,?)", rows)
+        c.commit(); c.close()
+
+    def test_models_now_never_blank(self):
+        old, tot = ta.DB, tuple(ta.TOT)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                self._db(tmp)
+                c = ta.db()
+                # No identity, no history: an explicit "none", which the page words as "No model loaded".
+                self.assertEqual(ta.models_now(c), {"names": [], "src": "none"})
+                # Identity says Ergo is running (and the other engine is idle).
+                self.fresh({"10.20.0.3:8888": "Ergo 1.1T", "10.20.0.2:8888": None, "10.20.0.1:1": "Ergo 1.1T"})
+                self.assertEqual(ta.models_now(c), {"names": ["Ergo 1.1T"], "src": "running"})
+                # Identity reachable but nothing is loaded.
+                self.fresh({"10.20.0.3:8888": None})
+                self.assertEqual(ta.models_now(c), {"names": [], "src": "none"})
+                c.close()
+                # No identity source: the last model that answered a request.
+                ta.IDENTITY["t"] = 0.0
+                self._db(tmp, [(time.time() - 5, self.ALIAS, "/v1/chat/completions", 10, 20, 1.0, 0.5, 200, "vllm"),
+                               (time.time() - 1, "bad", "/v1/chat/completions", None, None, 1.0, None, 500, "vllm")])
+                c = ta.db()
+                self.assertEqual(ta.models_now(c), {"names": [self.ALIAS], "src": "last"})
+                c.close()
+        finally:
+            ta.DB = old; ta.TOT[:] = tot
+
+    def test_stats_carry_models_now(self):
+        old, tot = ta.DB, tuple(ta.TOT)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                self._db(tmp)
+                self.fresh({"10.20.0.3:8888": "Ergo 1.1T"})
+                self.assertEqual(ta.api_stats()["models_now"]["names"], ["Ergo 1.1T"])
+        finally:
+            ta.DB = old; ta.TOT[:] = tot
+
+    def test_live_state_names_the_real_model(self):
+        self.fresh({"10.20.0.3:8888": "Ergo 1.1T"})
+        with ta.LIVE_LOCK:
+            ta.LIVE[987654] = {"model": self.ALIAS, "endpoint": "/v1/chat/completions", "out_est": 0, "t0": time.time(), "src": "vllm", "up": ("10.20.0.3", 8888)}
+        try:
+            streams, _ = ta.live_state()
+            s = [x for x in streams if x["id"] == 987654][0]
+            self.assertEqual(s["model"], self.ALIAS)   # what the client asked for is still reported
+            self.assertEqual(s["name"], "Ergo 1.1T")   # what the page shows
+        finally:
+            with ta.LIVE_LOCK: ta.LIVE.pop(987654, None)
+
+    def test_fetch_identity_parses_the_hub_payload_and_survives_errors(self):
+        body = json.dumps({"ok": True, "engines": [{"id": "deepseek", "host": "10.20.0.3", "port": 8888, "model": "Ergo 1.1T"},
+                                                    {"id": "nemotron", "host": "10.20.0.2", "port": 8888, "model": None}]}).encode()
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def do_GET(self):
+                if self.path != "/api/engines": self.send_response(404); self.end_headers(); return
+                self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            url = "http://127.0.0.1:%d/api/engines" % srv.server_address[1]
+            self.assertEqual(ta.fetch_identity(url), {"10.20.0.3:8888": "Ergo 1.1T", "10.20.0.2:8888": None})
+            self.assertIsNone(ta.fetch_identity("http://127.0.0.1:%d/nope" % srv.server_address[1]))
+        finally:
+            srv.shutdown(); srv.server_close()
+        self.assertIsNone(ta.fetch_identity("http://127.0.0.1:1/api/engines", timeout=0.3))
+        self.assertIsNone(ta.fetch_identity(""))
+
+    def test_page_shows_a_name_when_idle(self):
+        page = ta.PAGE
+        self.assertIn("function idleModel()", page)
+        self.assertIn("No model loaded", page)
+        self.assertNotIn("<b id=nm>–</b>", page)
+        self.assertIn("s.name||s.model", page)
+        self.assertIn("f.name||f.model", page)
+        # draw() sets the idle name unless a finished request is on show
+        self.assertIn("if(!doneShown)$('nm').innerHTML=idleModel()", page)
 
 
 if __name__ == "__main__":
