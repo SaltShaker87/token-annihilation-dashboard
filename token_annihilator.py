@@ -2,7 +2,7 @@
 """Token Annihilation Dashboard: transparent token-counting proxies (Ollama, vLLM, SGLang, llama.cpp / any
 OpenAI-compatible server) + llama.cpp log tailing + a tiny, gloriously dramatic dashboard. Stdlib only.
 MIT licensed. https://github.com/SaltShaker87/token-annihilation-dashboard"""
-import ast, errno, fcntl, http.client, http.server, json, os, re, socket, sqlite3, stat, subprocess, sys, threading, time, html, urllib.error, urllib.request
+import ast, errno, fcntl, http.client, http.server, json, os, re, select, socket, sqlite3, stat, subprocess, sys, threading, time, html, urllib.error, urllib.request
 from datetime import datetime
 from socketserver import ThreadingMixIn
 
@@ -384,20 +384,219 @@ def add_usage_opt(path, body):
     except Exception: pass
     return body
 
+# ===== Priority admission queue =====
+# Optional (PRIORITY_QUEUE unset = off, and every request is forwarded exactly as before). Live user requests ("high")
+# must never wait behind coding-lane requests, so the proxy holds back lower-priority tracked POSTs itself when the
+# upstream slots are full, and always hands a freed slot to the best waiter. The upstream (TensorFold / vLLM) also
+# queues, but only FIFO, so a lane request would otherwise sit in front of a user's.
+# Admission is keyed by the UPSTREAM, not the proxy port: several listening ports can share one upstream (e.g. two
+# proxies both -> 10.20.0.3:8888), and they must share one slot pool so a high request on one port jumps lane requests
+# queued through another.
+#   PRIORITY_QUEUE="10.20.0.3:8888:4:1,10.20.0.2:8894:8:1"   host:port:slots:reserve, comma-separated. The upstream
+#                               address (host, port) is what a proxy points at; slots>=1; reserve is clamped 0..slots-1.
+#                               Only POSTs to a tracked path go through admission; everything else passes straight through.
+#   PRIORITY_MAX_WAIT=3600      seconds a request may wait before 503 + Retry-After (0 = wait forever)
+PRIORITY_MAX_WAIT = 3600.0
+PRIORITY_CLASSES = ("high", "normal", "low")
+PRIORITY_ALIASES = {"prod": "high", "live": "high", "user": "high", "batch": "low", "lane": "low", "background": "low"}
+PRIORITY_HEADER = "x-request-priority"
+PRIORITY_WAKE = 1.0   # seconds between client-alive checks while a request waits
+ADMISSION_LOCK = threading.Lock()   # guards the ADMISSION registry itself (one object per upstream)
+
+def _parse_priority_queue(raw):
+    """PRIORITY_QUEUE -> {(host, port): (slots, reserve)}. Bad entries are skipped with one warning each.
+    Each entry is host:port:slots:reserve, so the last two fields are ints and host/port are the first two."""
+    out = {}
+    if not raw: return out
+    for item in raw.split(","):
+        item = item.strip()
+        if not item: continue
+        parts = item.split(":")
+        try:
+            if len(parts) != 4: raise ValueError("want host:port:slots:reserve")
+            host, port_s, slots_s, reserve_s = (p.strip() for p in parts)
+            if not host: raise ValueError("empty host")
+            port, slots, reserve = int(port_s), int(slots_s), int(reserve_s)
+            if not (0 < port < 65536) or slots < 1: raise ValueError("port must be 1..65535 and slots >= 1")
+        except (IndexError, ValueError) as e:
+            print("warning: ignoring PRIORITY_QUEUE entry %r (%s)" % (item, e), file=sys.stderr, flush=True); continue
+        out[(host, port)] = (slots, max(0, min(reserve, slots - 1)))
+    return out
+
+try:
+    _pmw = float(os.environ.get("PRIORITY_MAX_WAIT", "") or PRIORITY_MAX_WAIT)
+    PRIORITY_MAX_WAIT = _pmw if _pmw >= 0 else PRIORITY_MAX_WAIT
+except ValueError:
+    print("warning: ignoring PRIORITY_MAX_WAIT=%r; using %d" % (os.environ.get("PRIORITY_MAX_WAIT"), PRIORITY_MAX_WAIT), file=sys.stderr, flush=True)
+PRIORITY_QUEUE = _parse_priority_queue(os.environ.get("PRIORITY_QUEUE"))
+
+def _parse_port_classes(raw):
+    """PRIORITY_PORT_CLASS -> {listen_port: class}. Entries are port:class (class or alias); bad ones are skipped with a warning."""
+    out = {}
+    for item in (raw or "").split(","):
+        item = item.strip()
+        if not item: continue
+        try:
+            port_s, name = (x.strip().lower() for x in item.split(":"))
+            port = int(port_s)
+            cls = name if name in PRIORITY_CLASSES else PRIORITY_ALIASES.get(name)
+            if not (0 < port < 65536) or cls is None: raise ValueError("want port:high|normal|low")
+        except ValueError as e:
+            print("warning: ignoring PRIORITY_PORT_CLASS entry %r (%s)" % (item, e), file=sys.stderr, flush=True); continue
+        out[port] = cls
+    return out
+#   PRIORITY_PORT_CLASS="8892:high"   default class for requests arriving on a counting (listen) port, e.g. the port Hermes
+#                               uses. A /_p/<class>/ prefix or an X-Request-Priority header on the request still wins.
+PRIORITY_PORT_CLASS = _parse_port_classes(os.environ.get("PRIORITY_PORT_CLASS"))
+ADMISSION = {}   # (host, port) -> Admission; one shared controller per configured upstream, built lazily on first use
+
+def admission_for(host, port):
+    """The ONE Admission object for an upstream (host, port), shared by every proxy port that points at it. None when
+    that upstream is not configured. Built under the lock so two proxies starting at once never make two objects."""
+    key = (host, port)
+    with ADMISSION_LOCK:
+        adm = ADMISSION.get(key)
+        if adm is None and key in PRIORITY_QUEUE:
+            adm = ADMISSION[key] = Admission(*PRIORITY_QUEUE[key])
+        return adm
+
+def _priority_class(path):
+    """Class named by a /_p/<class>/ prefix, or None when the path has no such prefix."""
+    if path.startswith("/_p/"):
+        name = path[4:].split("/", 1)[0].lower()
+        return name if name in PRIORITY_CLASSES else "normal"
+    return None
+
+class Admission:
+    """Thread-safe slot accounting for ONE upstream (host, port), shared by every proxy port that points at it:
+    strict priority (high, normal, low), FIFO within a class. At most `slots` requests are upstream at once, and at
+    most slots-reserve of them are normal or low."""
+    def __init__(self, slots, reserve, max_wait=None):
+        self.slots, self.reserve = int(slots), int(reserve)
+        self.max_wait = PRIORITY_MAX_WAIT if max_wait is None else float(max_wait)
+        self.cv = threading.Condition()
+        self.inflight = dict.fromkeys(PRIORITY_CLASSES, 0)
+        self.waiting = dict.fromkeys(PRIORITY_CLASSES, 0)
+        self.admitted = dict.fromkeys(PRIORITY_CLASSES, 0)
+        self.timed_out = self.abandoned = 0
+        self._q, self._seq = [], dict.fromkeys(PRIORITY_CLASSES, 0)   # _seq[cls] = FIFO order WITHIN that class
+
+    def _can_admit(self, cls):
+        if sum(self.inflight.values()) >= self.slots: return False
+        return cls == "high" or self.inflight["normal"] + self.inflight["low"] < self.slots - self.reserve
+
+    def _admit(self, cls):
+        self.inflight[cls] += 1; self.admitted[cls] += 1
+
+    def _drain(self):
+        """Admit waiting requests, best first, until no waiter can be admitted. Strict priority (high, normal, low),
+        FIFO within a class, and the reserve keeps high a slot. Caller holds self.cv."""
+        changed = True
+        while changed:
+            changed = False
+            for me in sorted(self._q):   # sorted by (class index, seq): best waiter first
+                cls = PRIORITY_CLASSES[me[0]]
+                if self._can_admit(cls):
+                    self._q.remove(me); self.waiting[cls] -= 1; self._admit(cls)
+                    changed = True; break
+
+    def acquire(self, cls, client_gone):
+        """Take a slot for `cls`, waiting while it is not eligible. Returns the wait in seconds, or None when the
+        request was abandoned (client gone) or timed out -- nothing was taken, and the caller must not release."""
+        with self.cv:
+            if not self._q and self._can_admit(cls):   # nothing waiting ahead of us: take the slot now
+                self._admit(cls); return 0.0
+            self._seq[cls] += 1; me = (PRIORITY_CLASSES.index(cls), self._seq[cls])   # per-class seq: FIFO inside a class
+            self._q.append(me); self.waiting[cls] += 1
+            self._drain()   # a slot may be free for us right now (e.g. a high request with room under the cap)
+            t0 = time.time()
+            try:
+                while me in self._q:
+                    if client_gone():
+                        self._q.remove(me); self.waiting[cls] -= 1; self.abandoned += 1; return None
+                    if self.max_wait and time.time() - t0 >= self.max_wait:
+                        self._q.remove(me); self.waiting[cls] -= 1; self.timed_out += 1; return None
+                    self.cv.wait(PRIORITY_WAKE)
+                return time.time() - t0   # _drain admitted us
+            except BaseException:
+                if me in self._q:
+                    self._q.remove(me); self.waiting[cls] -= 1
+                raise
+
+    def release(self, cls):
+        with self.cv:
+            self.inflight[cls] -= 1
+            self._drain()   # the freed slot goes to the best waiter
+            self.cv.notify_all()
+
+    def snapshot(self):
+        with self.cv:
+            return {"slots": self.slots, "reserve": self.reserve, "inflight": dict(self.inflight), "waiting": dict(self.waiting),
+                    "admitted": dict(self.admitted), "max_wait_s": self.max_wait, "timed_out": self.timed_out, "abandoned": self.abandoned}
+
 class Proxy(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     UPH, UPP, SRC = UP_HOST, UP_PORT, "proxy"
     def log_message(self, *a): pass
     def handle_any(self):
         t0 = time.time()
+        if self.path.split("?")[0] == "/__queue":   # introspection only: never forwarded upstream, counted or logged
+            adm = admission_for(self.UPH, self.UPP)
+            up_key = "%s:%d" % (self.UPH, self.UPP)
+            state = adm.snapshot() if adm else {
+                "slots": 0, "reserve": 0, "inflight": dict.fromkeys(PRIORITY_CLASSES, 0), "waiting": dict.fromkeys(PRIORITY_CLASSES, 0),
+                "admitted": dict.fromkeys(PRIORITY_CLASSES, 0), "max_wait_s": PRIORITY_MAX_WAIT, "timed_out": 0, "abandoned": 0}
+            j = json.dumps(dict({"enabled": adm is not None, "upstream": up_key}, **state,
+                                all={"%s:%d" % k: dict({"enabled": True}, **a.snapshot()) for k, a in list(ADMISSION.items())})).encode()
+            self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(j))); self.end_headers()
+            self.wfile.write(j); return
         n = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(n) if n else None
+        cls = _priority_class(self.path)
+        if cls is not None:   # strip /_p/<class>/ before anything else looks at the path
+            rest = self.path[4:]
+            self.path = (rest.split("/", 1)[1] if "/" in rest else "") or "/"
+            if not self.path.startswith("/"): self.path = "/" + self.path
         if self.command == "POST": body = add_usage_opt(self.path.split("?")[0], body)
-        up = http.client.HTTPConnection(self.UPH, self.UPP, timeout=3600)
-        hdrs = {k: v for k, v in self.headers.items() if k.lower() not in HOP and k.lower() != "content-length"}
+        hdr_prio = self.headers.get("X-Request-Priority")
+        if cls is None and hdr_prio:
+            name = hdr_prio.strip().lower()
+            cls = name if name in PRIORITY_CLASSES else PRIORITY_ALIASES.get(name, "normal")
+        if cls is None: cls = PRIORITY_PORT_CLASS.get(self.server.server_address[1])   # per-port default, else None = normal
+        hdrs = {k: v for k, v in self.headers.items() if k.lower() not in HOP and k.lower() != "content-length" and k.lower() != PRIORITY_HEADER}   # never forwarded upstream
         if body is not None: hdrs["Content-Length"] = str(len(body))
         path = self.path.split("?")[0]
         track = self.command == "POST" and path in TRACK
+        adm, wait_s, held = admission_for(self.UPH, self.UPP), 0.0, None
+        if track and adm is not None:   # hold lane requests back so a live user request never waits behind them
+            gone = [False]
+            def client_gone():   # polled while waiting: EOF (or any socket error) means the client left
+                if gone[0]: return True
+                try:
+                    if select.select([self.connection], [], [], 0)[0] and not self.connection.recv(1, socket.MSG_PEEK): gone[0] = True
+                except (OSError, ValueError): gone[0] = True
+                return gone[0]
+            w = adm.acquire(cls or "normal", client_gone)
+            if w is None:   # abandoned or timed out: never takes a slot, never reaches upstream
+                if not gone[0]:
+                    msg = b"priority queue: waited longer than the limit, try again shortly\n"
+                    self.send_response(503); self.send_header("Content-Type", "text/plain"); self.send_header("Retry-After", "30")
+                    self.send_header("Content-Length", str(len(msg))); self.end_headers()
+                    try: self.wfile.write(msg); self.wfile.flush()
+                    except OSError: pass
+                self.close_connection = True; return
+            wait_s, held = w, cls or "normal"
+            t0 = time.time()   # durations and tokens/sec are measured from here, exactly as without the queue
+        freed = [False]
+        def free_slot():   # exactly once: normal finish, upstream failure, or client gone
+            if held is not None and not freed[0]: freed[0] = True; adm.release(held)   # held is only set when adm is not None
+        try:
+            self._relay(body, hdrs, path, track, t0, adm, held, wait_s, free_slot)
+        finally:
+            free_slot()
+
+    def _relay(self, body, hdrs, path, track, t0, adm, held, wait_s, free_slot):
+        up = http.client.HTTPConnection(self.UPH, self.UPP, timeout=3600)
         rid = None
         if track:   # non-streamed: nothing arrives until the answer is done, so show it as in flight from the start
             try:
@@ -413,11 +612,14 @@ class Proxy(http.server.BaseHTTPRequestHandler):
         except Exception as e:
             if rid is not None:
                 with LIVE_LOCK: LIVE.pop(rid, None); live_bump()
+            free_slot()   # the slot goes back now, not after the stats bookkeeping below
             self.send_error(502, "upstream error: %s" % e); return
         self.send_response(r.status, r.reason)
         chunked = r.getheader("Content-Length") is None and self.command != "HEAD" and r.status not in (204, 304)
         for k, v in r.getheaders():
             if k.lower() not in HOP: self.send_header(k, v)
+        if held is not None:
+            self.send_header("X-Priority-Class", held); self.send_header("X-Queue-Wait-Ms", str(int(wait_s * 1000)))
         if chunked: self.send_header("Transfer-Encoding", "chunked")
         self.end_headers()
         tail = bytearray()
@@ -451,6 +653,7 @@ class Proxy(http.server.BaseHTTPRequestHandler):
             if chunked: self.wfile.write(b"0\r\n\r\n"); self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError): pass
         finally: up.close()
+        free_slot()   # the client has its last byte: hand the slot to the next waiter before parsing/logging
         if track:
             try:
                 model, inp, out, eval_s = parse_usage(path, body, bytes(tail))
@@ -511,6 +714,7 @@ def check_runtimes():
         if rt["cls"] is not Proxy and kind in SWAPPABLE and rt["src"] in SWAPPABLE and kind != rt["src"]:
             print("upstream %s:%d is now %s (was %s)" % (rt["up"][0], rt["up"][1], SOURCE_LABELS.get(kind, kind), SOURCE_LABELS.get(rt["src"], rt["src"])), flush=True)
             rt["src"] = rt["cls"].SRC = kind
+            admission_for(rt["up"][0], rt["up"][1])   # relabel only changes the source; the upstream key stays the same
         # the :11435 proxy is Ollama's by default, but people point it at vLLM or SGLang too: label by what actually answers
         if rt["cls"] is Proxy and not PROXY_SOURCE and kind in ("ollama", "vllm", "sglang", "llamacpp"):
             Proxy.SRC = rt["src"] = "proxy" if kind == "ollama" else kind
@@ -560,6 +764,7 @@ def start_proxy(cls, src, port, up, auto=False, how="env"):
 def bind_proxy(rt):
     src, port, up = rt["src"], rt["listen"], rt["up"]
     label = SOURCE_LABELS.get(src, src)
+    admission_for(up[0], up[1])   # the shared controller for this upstream, if it is configured (else None)
     try: srv = TS((PROXY_BIND, port), rt["cls"])
     except OSError as e:
         rt["error"] = "port %d busy" % port
