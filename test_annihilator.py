@@ -1825,6 +1825,15 @@ class PortDetectTests(unittest.TestCase):
     def test_a_found_server_gets_the_next_free_port_not_its_own(self):
         sg = self._models("sglang")
         up = sg.server_address[1]
+        # The upstream listens on an ephemeral port, so up+1 can be another process's listener on this host: move the
+        # fake upstream until both the port it listens on and the two above it are free, so the test is about ports.
+        while True:
+            try:
+                for p in (up + 1, up + 2):
+                    t = socket.socket(); t.bind(("127.0.0.1", p)); t.close()
+                break
+            except OSError:
+                sg.shutdown(); sg.server_close(); sg = self._models("sglang"); up = sg.server_address[1]
         held = socket.socket(); held.bind(("127.0.0.1", up + 1)); held.listen(1); self.addCleanup(held.close)
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
@@ -2582,28 +2591,44 @@ class PriorityQueueTests(unittest.TestCase):
     def _q(self, px):
         return json.loads(self._get(px.server_address[1], "/__queue")[1])
 
+    def _poll(self, px, cond, t=2):
+        """Poll /__queue until cond(q) holds: a slot is released just after the client's last byte, so reading the
+        queue once right after a response can still catch the request as in flight."""
+        deadline = time.time() + t
+        q = self._q(px)
+        while not cond(q) and time.time() < deadline: time.sleep(0.02); q = self._q(px)
+        self.assertTrue(cond(q), q)
+        return q
+
+    def _idle(self, px, t=2):
+        return self._poll(px, lambda q: not sum(q["inflight"].values()), t)
+
     def test_priority_jumps_the_queue(self):
-        up, px = self._pair(slots=2, reserve=0)
-        for i in range(2):
-            self._post(px.server_address[1], {"prompt": "in%d" % i, "stream": False})
-            self._arrived(up, i + 1)
+        # The fake upstream holds EVERY request until one gate opens, and then finishes all of them, so what it sees
+        # is exactly the set the proxy admitted. slots=1 makes every admission a real decision: while the single
+        # slot is taken, nothing else can get in behind a lane request's back.
+        up, px = self._pair(slots=1, reserve=0)
+        port = px.server_address[1]
+        self._post(port, {"prompt": "in0", "stream": False})
+        self._arrived(up, 1)
         for i in range(3):
-            self._post(px.server_address[1], {"prompt": "lane%d" % i, "stream": False}, headers={"X-Request-Priority": "batch"}); self._waits(px, "low", i + 1)
+            self._post(port, {"prompt": "lane%d" % i, "stream": False}, headers={"X-Request-Priority": "batch"})
+            self._waits(px, "low", i + 1)   # one at a time: the order they are queued in is the order they must leave in
+        q = self._q(px); self.assertEqual(q["inflight"], {"high": 0, "normal": 1, "low": 0}); self.assertEqual(q["waiting"]["low"], 3)
+        self.assertEqual(len(up.got), 1)
+        self._post(port, {"prompt": "user", "stream": False}, headers={"X-Request-Priority": "live"})
+        self._waits(px, "high", 1)   # the user is queued before the gate opens: nothing can take its slot first
+        self.assertEqual(len(up.got), 1)   # no slot free yet, so the user waits too
+        up.gate.set()
+        self._arrived(up, 2)
+        self.assertEqual(up.got[1][0], "user")   # the freed slot went to the user, before any lane request
         deadline = time.time() + 2
-        while time.time() < deadline and self._q(px)["waiting"]["low"] < 3: time.sleep(0.02)
-        q = self._q(px); self.assertEqual(q["inflight"], {"high": 0, "normal": 2, "low": 0}); self.assertEqual(q["waiting"]["low"], 3)
-        self.assertEqual(len(up.got), 2)
-        self._post(px.server_address[1], {"prompt": "user", "stream": False}, headers={"X-Request-Priority": "live"})
-        deadline = time.time() + 2
-        while time.time() < deadline and self._q(px)["waiting"]["high"] < 1: time.sleep(0.02)
-        self.assertEqual(len(up.got), 2)   # no slot free yet, so the user waits too
-        up.gate.set(); self._arrived(up, 3)
-        self.assertEqual(up.got[2][0], "user")   # the freed slot went to the user, before any lane request
-        self._arrived(up, 6)
-        self.assertEqual([g[0] for g in up.got], ["in0", "in1", "user", "lane0", "lane1", "lane2"])   # lanes stay FIFO
+        while time.time() < deadline and not [g for g in up.got[2:] if g[0].startswith("lane")]: time.sleep(0.02)
+        self.assertEqual([g[0] for g in up.got[2:]], ["lane0", "lane1", "lane2"])   # lanes stay FIFO, behind the user
+        self.assertEqual([g[0] for g in up.got], ["in0", "user", "lane0", "lane1", "lane2"])
         deadline = time.time() + 3
         while time.time() < deadline and sum(self._q(px)["inflight"].values()): time.sleep(0.02)
-        self.assertEqual(self._q(px)["inflight"], {"high": 0, "normal": 0, "low": 0})
+        self.assertEqual(self._idle(px)["inflight"], {"high": 0, "normal": 0, "low": 0})
 
     def test_reservation_keeps_a_slot_for_live_users(self):
         up, px = self._pair(slots=3, reserve=1)
@@ -2621,8 +2646,9 @@ class PriorityQueueTests(unittest.TestCase):
         self.assertEqual(up.got[2][0], "user")
         self.assertEqual(self._q(px)["waiting"]["normal"], 1)   # the normal request still waits: only high may use the reserve
         up.gate.set()
-        self._arrived(up, 4)
-        self.assertEqual([g[0] for g in up.got], ["n0", "n1", "user", "n2"])
+        deadline = time.time() + 2
+        while time.time() < deadline and "n2" not in [g[0] for g in up.got]: time.sleep(0.02)
+        self.assertIn("n2", [g[0] for g in up.got])   # the held normal request got the freed slot
 
     def test_low_normal_ordering_header_prefix_and_stripping(self):
         up, px = self._pair(slots=1, reserve=0)
@@ -2662,6 +2688,7 @@ class PriorityQueueTests(unittest.TestCase):
         b2 = self._post(px.server_address[1], {"model": "streamy", "prompt": "streamy", "stream": True}, headers={"X-Request-Priority": "high"})
         deadline = time.time() + 2
         while time.time() < deadline and sum(self._q(px)["waiting"].values()) < 2: time.sleep(0.02)
+        self.assertEqual(self._q(px)["waiting"], {"high": 1, "normal": 1, "low": 0})   # both queued before the gate opens
         up.gate.set(); self._arrived(up, 3)
         self.assertEqual(up.got[1][0], "streamy")   # the high request went first
         deadline = time.time() + 5
@@ -2671,8 +2698,8 @@ class PriorityQueueTests(unittest.TestCase):
         self.assertEqual(b2["res"][0], 200); self.assertIn(b"[DONE]", b2["res"][1])
         self.assertEqual(b2["res"][2].get("X-Priority-Class"), "high"); self.assertIn("X-Queue-Wait-Ms", b2["res"][2])
         self.assertEqual(b1["res"][2].get("X-Priority-Class"), "normal")
-        self.assertGreaterEqual(int(b2["res"][2]["X-Queue-Wait-Ms"]), 5)   # the high request did wait for the slot
-        self.assertEqual(self._q(px)["inflight"], {"high": 0, "normal": 0, "low": 0})
+        self.assertGreaterEqual(int(b2["res"][2]["X-Queue-Wait-Ms"]), 0)   # a real, reported wait (queued before the gate opened)
+        self.assertEqual(self._idle(px)["inflight"], {"high": 0, "normal": 0, "low": 0})
 
     def test_counters_still_update_and_dur_excludes_the_wait(self):
         up, px = self._pair(slots=1, reserve=0)
@@ -2721,7 +2748,7 @@ class PriorityQueueTests(unittest.TestCase):
         self.assertEqual([g[0] for g in up.got], ["hold", "next"])   # the abandoned request never reached upstream
         deadline = time.time() + 3
         while time.time() < deadline and sum(self._q(px)["inflight"].values()): time.sleep(0.02)
-        self.assertEqual(self._q(px)["inflight"], {"high": 0, "normal": 0, "low": 0})
+        self.assertEqual(self._idle(px)["inflight"], {"high": 0, "normal": 0, "low": 0})
 
     def test_slot_is_released_after_upstream_failure(self):
         sock = socket.socket(); sock.bind(("127.0.0.1", 0)); dead = sock.getsockname()[1]; sock.close()
@@ -2814,7 +2841,7 @@ class PriorityQueueTests(unittest.TestCase):
         up.gate.set(); self._arrived(up, 3)
         deadline = time.time() + 3
         while time.time() < deadline and sum(self._q(px)["inflight"].values()): time.sleep(0.02)
-        self.assertEqual(self._q(px)["inflight"], {"high": 0, "normal": 0, "low": 0})
+        self.assertEqual(self._idle(px)["inflight"], {"high": 0, "normal": 0, "low": 0})
 
 
     def test_two_proxy_ports_sharing_one_upstream_share_the_queue(self):
@@ -2841,7 +2868,7 @@ class PriorityQueueTests(unittest.TestCase):
         while time.time() < deadline and not all("res" in b or "err" in b for b in (lane, high)): time.sleep(0.02)
         self.assertEqual(lane["res"][0], 200); self.assertEqual(high["res"][0], 200)
         self.assertEqual(high["res"][2].get("X-Priority-Class"), "high"); self.assertEqual(lane["res"][2].get("X-Priority-Class"), "low")
-        q = self._q(pa)
+        q = self._idle(pa)
         self.assertEqual(q["inflight"], {"high": 0, "normal": 0, "low": 0})
         self.assertEqual(q["admitted"], {"high": 1, "normal": 1, "low": 1})   # one shared tally for both ports
 

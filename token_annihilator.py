@@ -460,7 +460,7 @@ class Admission:
         self.waiting = dict.fromkeys(PRIORITY_CLASSES, 0)
         self.admitted = dict.fromkeys(PRIORITY_CLASSES, 0)
         self.timed_out = self.abandoned = 0
-        self._q, self._seq = [], 0
+        self._q, self._seq = [], dict.fromkeys(PRIORITY_CLASSES, 0)   # _seq[cls] = FIFO order WITHIN that class
 
     def _can_admit(self, cls):
         if sum(self.inflight.values()) >= self.slots: return False
@@ -487,7 +487,7 @@ class Admission:
         with self.cv:
             if not self._q and self._can_admit(cls):   # nothing waiting ahead of us: take the slot now
                 self._admit(cls); return 0.0
-            self._seq += 1; me = (PRIORITY_CLASSES.index(cls), self._seq)
+            self._seq[cls] += 1; me = (PRIORITY_CLASSES.index(cls), self._seq[cls])   # per-class seq: FIFO inside a class
             self._q.append(me); self.waiting[cls] += 1
             self._drain()   # a slot may be free for us right now (e.g. a high request with room under the cap)
             t0 = time.time()
@@ -567,12 +567,15 @@ class Proxy(http.server.BaseHTTPRequestHandler):
                 self.close_connection = True; return
             wait_s, held = w, cls or "normal"
             t0 = time.time()   # durations and tokens/sec are measured from here, exactly as without the queue
+        freed = [False]
+        def free_slot():   # exactly once: normal finish, upstream failure, or client gone
+            if held is not None and not freed[0]: freed[0] = True; adm.release(held)   # held is only set when adm is not None
         try:
-            self._relay(body, hdrs, path, track, t0, adm, held, wait_s)
+            self._relay(body, hdrs, path, track, t0, adm, held, wait_s, free_slot)
         finally:
-            if held is not None: adm.release(held)   # exactly once: normal finish, upstream failure, or client gone
+            free_slot()
 
-    def _relay(self, body, hdrs, path, track, t0, adm, held, wait_s):
+    def _relay(self, body, hdrs, path, track, t0, adm, held, wait_s, free_slot):
         up = http.client.HTTPConnection(self.UPH, self.UPP, timeout=3600)
         rid = None
         if track:   # non-streamed: nothing arrives until the answer is done, so show it as in flight from the start
@@ -589,6 +592,7 @@ class Proxy(http.server.BaseHTTPRequestHandler):
         except Exception as e:
             if rid is not None:
                 with LIVE_LOCK: LIVE.pop(rid, None); live_bump()
+            free_slot()   # the slot goes back now, not after the stats bookkeeping below
             self.send_error(502, "upstream error: %s" % e); return
         self.send_response(r.status, r.reason)
         chunked = r.getheader("Content-Length") is None and self.command != "HEAD" and r.status not in (204, 304)
@@ -629,6 +633,7 @@ class Proxy(http.server.BaseHTTPRequestHandler):
             if chunked: self.wfile.write(b"0\r\n\r\n"); self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError): pass
         finally: up.close()
+        free_slot()   # the client has its last byte: hand the slot to the next waiter before parsing/logging
         if track:
             try:
                 model, inp, out, eval_s = parse_usage(path, body, bytes(tail))
