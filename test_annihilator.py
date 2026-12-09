@@ -2872,6 +2872,31 @@ class PriorityQueueTests(unittest.TestCase):
         self.assertEqual(q["inflight"], {"high": 0, "normal": 0, "low": 0})
         self.assertEqual(q["admitted"], {"high": 1, "normal": 1, "low": 1})   # one shared tally for both ports
 
+    def test_port_default_class(self):
+        self.assertEqual(ta._parse_port_classes("8892:high, 8889:batch,bad,70000:high,8893:x"), {8892: "high", 8889: "low"})
+        up, px = self._pair(slots=1, reserve=0)
+        port = px.server_address[1]
+        saved = dict(ta.PRIORITY_PORT_CLASS)
+        self.addCleanup(lambda: (ta.PRIORITY_PORT_CLASS.clear(), ta.PRIORITY_PORT_CLASS.update(saved)))
+        ta.PRIORITY_PORT_CLASS.clear(); ta.PRIORITY_PORT_CLASS[port] = "high"
+        a = self._post(port, {"prompt": "hold", "stream": False}, headers={"X-Request-Priority": "batch"})   # header beats the port default
+        self._arrived(up, 1)
+        b = self._post(port, {"prompt": "dflt", "stream": False}); self._waits(px, "high", 1)   # no header: the port default is high
+        self.assertEqual(self._q(px)["waiting"]["normal"], 0)
+        up.gate.set()
+        for x in (a, b):
+            for _ in range(250):
+                if "res" in x: break
+                time.sleep(0.02)
+        self.assertEqual(a["res"][2].get("X-Priority-Class"), "low"); self.assertEqual(b["res"][2].get("X-Priority-Class"), "high")
+        ta.PRIORITY_PORT_CLASS.clear()
+        c = self._post(port, {"prompt": "none", "stream": False})
+        for _ in range(250):
+            if "res" in c: break
+            time.sleep(0.02)
+        self.assertEqual(c["res"][2].get("X-Priority-Class"), "normal")
+
+
 
 if __name__ == "__main__":
     unittest.main()

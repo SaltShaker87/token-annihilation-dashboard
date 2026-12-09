@@ -292,6 +292,8 @@ Classes are `high`, `normal` (the default) and `low`; strict priority, FIFO with
 
 `/_p/<class>/` at the start of any path sets the class and is stripped (an unknown class is treated as `normal`). The `X-Request-Priority` header is case-insensitive and takes a class name (`high`, `normal`, `low`) or an alias: `prod` / `live` / `user` -> high, `batch` / `lane` / `background` -> low, anything else -> normal. It is never forwarded upstream. Only tracked POSTs (chat, completions, responses, messages, embeddings) are held back; `GET /v1/models`, tokenize and everything else pass straight through.
 
+A program that cannot add a header or prefix (an agent with a fixed base URL) can be given a default class by the port it talks to: `PRIORITY_PORT_CLASS=8892:high` (comma-separated `port:class`, class names or aliases). The prefix and header still win over it.
+
 Admitted responses carry `X-Priority-Class` and `X-Queue-Wait-Ms` headers (only when the queue is on for that upstream). `GET /__queue` on any counting port returns JSON with that port's upstream state (`enabled`, `upstream`, `slots`, `reserve`, `inflight`, `waiting`, `admitted`, `max_wait_s`, `timed_out`, `abandoned`) plus an `all` map of every configured upstream. It is never forwarded or counted.
 
 ## Configuration
@@ -319,6 +321,7 @@ Admitted responses carry `X-Priority-Class` and `X-Queue-Wait-Ms` headers (only 
 | `LLAMA_MODEL` | `llama.cpp` | Model name until the log says which GGUF was loaded |
 | `LLAMA_STARTS` | empty | Optional comma-separated epoch start times for exact `--llama-backfill` timestamps |
 | `PRIORITY_QUEUE` | empty (off) | `host:port:slots:reserve`, comma-separated. Keyed by the **upstream** address a proxy points at, so every counting port that shares one upstream shares one slot pool. Only tracked POSTs are held back; see [Priority admission queue](#priority-admission-queue) |
+| `PRIORITY_PORT_CLASS` | empty | `port:class`, comma-separated: default priority class for requests that arrive on that counting port, e.g. `8892:high`. A prefix or header on the request wins |
 | `PRIORITY_MAX_WAIT` | `3600` | Seconds a queued request may wait before a `503` + `Retry-After`. `0` = wait forever |
 | `STATS_DB` | `./stats.db` | SQLite file |
 | `MS_USD_TIERS` | `1000:100,10000:500,*:10000` | Dollar-saved milestones as `upper_bound:step` pairs: every `step` up to `upper_bound`, then the next pair. `*` means no upper bound and goes last |

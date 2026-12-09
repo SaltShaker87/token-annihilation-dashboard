@@ -429,6 +429,25 @@ try:
 except ValueError:
     print("warning: ignoring PRIORITY_MAX_WAIT=%r; using %d" % (os.environ.get("PRIORITY_MAX_WAIT"), PRIORITY_MAX_WAIT), file=sys.stderr, flush=True)
 PRIORITY_QUEUE = _parse_priority_queue(os.environ.get("PRIORITY_QUEUE"))
+
+def _parse_port_classes(raw):
+    """PRIORITY_PORT_CLASS -> {listen_port: class}. Entries are port:class (class or alias); bad ones are skipped with a warning."""
+    out = {}
+    for item in (raw or "").split(","):
+        item = item.strip()
+        if not item: continue
+        try:
+            port_s, name = (x.strip().lower() for x in item.split(":"))
+            port = int(port_s)
+            cls = name if name in PRIORITY_CLASSES else PRIORITY_ALIASES.get(name)
+            if not (0 < port < 65536) or cls is None: raise ValueError("want port:high|normal|low")
+        except ValueError as e:
+            print("warning: ignoring PRIORITY_PORT_CLASS entry %r (%s)" % (item, e), file=sys.stderr, flush=True); continue
+        out[port] = cls
+    return out
+#   PRIORITY_PORT_CLASS="8892:high"   default class for requests arriving on a counting (listen) port, e.g. the port Hermes
+#                               uses. A /_p/<class>/ prefix or an X-Request-Priority header on the request still wins.
+PRIORITY_PORT_CLASS = _parse_port_classes(os.environ.get("PRIORITY_PORT_CLASS"))
 ADMISSION = {}   # (host, port) -> Admission; one shared controller per configured upstream, built lazily on first use
 
 def admission_for(host, port):
@@ -543,6 +562,7 @@ class Proxy(http.server.BaseHTTPRequestHandler):
         if cls is None and hdr_prio:
             name = hdr_prio.strip().lower()
             cls = name if name in PRIORITY_CLASSES else PRIORITY_ALIASES.get(name, "normal")
+        if cls is None: cls = PRIORITY_PORT_CLASS.get(self.server.server_address[1])   # per-port default, else None = normal
         hdrs = {k: v for k, v in self.headers.items() if k.lower() not in HOP and k.lower() != "content-length" and k.lower() != PRIORITY_HEADER}   # never forwarded upstream
         if body is not None: hdrs["Content-Length"] = str(len(body))
         path = self.path.split("?")[0]
