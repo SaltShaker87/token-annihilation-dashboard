@@ -275,6 +275,25 @@ A counting port that is already taken does not stop the dashboard. That one prox
 
 Upgrading from the earlier multi-engine build? Its `ENGINES`, `VLLM_*` and `LLAMACPP_*` settings still work, and rows it saved are relabelled from Ollama to their real runtime the first time this version starts. SGLang is on by default now. An `ENGINES` list you set yourself is used as written, so add `sglang` to that list if you want the automatic SGLang port.
 
+## Priority admission queue
+
+Optional, off by default. When several programs share one upstream, the upstream serves a fixed number of requests at once (for example 4 TensorFold slots) and queues the rest FIFO. That would let a coding-lane request sit in front of a live user request. With `PRIORITY_QUEUE` set, the counting proxies hold back lower-priority requests themselves and always give a freed upstream slot to the highest-priority waiter. Lane throughput drops while users are active; that is expected.
+
+Admission is keyed by the **upstream** (`host:port`), not by the counting port. If two counting ports point at the same upstream, they share one slot pool and one queue, so a high request on either port jumps lane requests queued through the other. Each entry is `host:port:slots:reserve`:
+
+    PRIORITY_QUEUE=10.20.0.3:8888:4:1,10.20.0.2:8894:8:1
+
+That gives the `10.20.0.3:8888` upstream 4 slots with 1 reserved for high priority, and the Qwen upstream on `10.20.0.2:8894` 8 slots with 1 reserved. `slots` >= 1; `reserve` is clamped to `0..slots-1` and can only be used by high requests. Bad entries are ignored with a warning. `PRIORITY_MAX_WAIT` (default 3600 seconds, `0` = forever) is how long a request may wait before it is answered `503` with `Retry-After: 30`.
+
+Classes are `high`, `normal` (the default) and `low`; strict priority, FIFO within a class, never preemptive. Pick a class per request either by a path prefix or a header:
+
+    curl -s http://127.0.0.1:8889/_p/high/v1/chat/completions -d '{...}'     # prefix: stripped before forwarding
+    curl -s http://127.0.0.1:8889/v1/chat/completions -H 'X-Request-Priority: live' -d '{...}'
+
+`/_p/<class>/` at the start of any path sets the class and is stripped (an unknown class is treated as `normal`). The `X-Request-Priority` header is case-insensitive and takes a class name (`high`, `normal`, `low`) or an alias: `prod` / `live` / `user` -> high, `batch` / `lane` / `background` -> low, anything else -> normal. It is never forwarded upstream. Only tracked POSTs (chat, completions, responses, messages, embeddings) are held back; `GET /v1/models`, tokenize and everything else pass straight through.
+
+Admitted responses carry `X-Priority-Class` and `X-Queue-Wait-Ms` headers (only when the queue is on for that upstream). `GET /__queue` on any counting port returns JSON with that port's upstream state (`enabled`, `upstream`, `slots`, `reserve`, `inflight`, `waiting`, `admitted`, `max_wait_s`, `timed_out`, `abandoned`) plus an `all` map of every configured upstream. It is never forwarded or counted.
+
 ## Configuration
 
 | Env var | Default | What |
@@ -299,6 +318,8 @@ Upgrading from the earlier multi-engine build? Its `ENGINES`, `VLLM_*` and `LLAM
 | `LLAMA_READ_MAX` | `2000000` | Max new log bytes read per pass, so a big file cannot stall the page |
 | `LLAMA_MODEL` | `llama.cpp` | Model name until the log says which GGUF was loaded |
 | `LLAMA_STARTS` | empty | Optional comma-separated epoch start times for exact `--llama-backfill` timestamps |
+| `PRIORITY_QUEUE` | empty (off) | `host:port:slots:reserve`, comma-separated. Keyed by the **upstream** address a proxy points at, so every counting port that shares one upstream shares one slot pool. Only tracked POSTs are held back; see [Priority admission queue](#priority-admission-queue) |
+| `PRIORITY_MAX_WAIT` | `3600` | Seconds a queued request may wait before a `503` + `Retry-After`. `0` = wait forever |
 | `STATS_DB` | `./stats.db` | SQLite file |
 | `MS_USD_TIERS` | `1000:100,10000:500,*:10000` | Dollar-saved milestones as `upper_bound:step` pairs: every `step` up to `upper_bound`, then the next pair. `*` means no upper bound and goes last |
 | `MS_USD_FIXED` | empty | Extra one-off dollar milestones, comma-separated |

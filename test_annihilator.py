@@ -2462,5 +2462,389 @@ class RealModelNameTests(unittest.TestCase):
         self.assertIn("if(!doneShown)$('nm').innerHTML=idleModel()", page)
 
 
+class PriorityQueueTests(unittest.TestCase):
+    """Admission queue: hold lane requests back so a live user request goes first. Fake upstream holds every request
+    until the test releases it, so slots stay full and arrival order is easy to read."""
+
+    def test_priority_queue_env_format(self):
+        # host:port:slots:reserve, keyed by the upstream; bad entries skipped; reserve clamped
+        q = ta._parse_priority_queue("10.20.0.3:8888:4:1,10.20.0.2:8894:8:1")
+        self.assertEqual(q, {("10.20.0.3", 8888): (4, 1), ("10.20.0.2", 8894): (8, 1)})
+        q = ta._parse_priority_queue("qwen:8893:8:99,bad,1.2.3.4:0:4:1,host:8888:4:x")
+        self.assertEqual(q, {("qwen", 8893): (8, 7)})   # reserve clamped to slots-1; bad entries ignored
+        self.assertEqual(ta._parse_priority_queue(""), {})
+
+    class Up(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        def log_message(self, *a): pass
+        def do_GET(self):
+            self.server.got.append(("GET", self.path, dict(self.headers)))
+            body = b'{"object":"list","data":[]}'
+            self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+        def do_POST(self):
+            raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            try: prompt = json.loads(raw or b"{}").get("prompt")
+            except Exception: prompt = None
+            self.server.got.append((prompt, self.path, dict(self.headers)))
+            self.server.arrived.set()
+            self.server.gate.wait(8)
+            if self.server.fail: self.close_connection = True; return
+            stream = False
+            try: stream = json.loads(raw or b"{}").get("stream") is True
+            except Exception: pass
+            if stream:
+                self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.send_header("Transfer-Encoding", "chunked"); self.end_headers()
+                for part in (['data: {"model":"m","choices":[{"delta":{"content":"a"}}]}\n\n'] * 2 +
+                             ['data: {"model":"m","choices":[],"usage":{"prompt_tokens":3,"completion_tokens":4}}\n\n', 'data: [DONE]\n\n']):
+                    self.wfile.write(b"%x\r\n%s\r\n" % (len(part), part.encode())); self.wfile.flush(); time.sleep(0.02)
+                self.wfile.write(b"0\r\n\r\n"); return
+            body = json.dumps({"model": "m", "usage": {"prompt_tokens": 5, "completion_tokens": 7}}).encode()
+            self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="pqueue-")
+        self.saved = (ta.DB, tuple(ta.TOT), dict(ta.LIVE), list(ta.DONE), ta.LIVE_VER[0], ta._rid[0], ta.CLIENTS[0],
+                      dict(ta.PRIORITY_QUEUE), dict(ta.ADMISSION), ta.PRIORITY_MAX_WAIT, ta.PRIORITY_WAKE)
+        ta.DB = os.path.join(self.tmp, "s.db")
+        ta.LIVE.clear(); ta.DONE.clear(); ta.init_db()
+        ta.PRIORITY_QUEUE.clear(); ta.ADMISSION.clear(); ta.PRIORITY_WAKE = 0.05
+        self.servers, self.clients = [], []
+        self.addCleanup(self._cleanup)
+
+    def _cleanup(self):
+        for s in self.servers:
+            if isinstance(s, threading.Thread): s.join(6); continue
+            if hasattr(s, "gate"): s.gate.set()
+            try: s.shutdown(); s.server_close()
+            except Exception: pass
+        for c in self.clients:
+            try: c.close()
+            except Exception: pass
+        (db, tot, live, done, ver, rid, clients, pq, adm, mw, wake) = self.saved
+        ta.DB = db; ta.TOT[:] = tot; ta.LIVE.clear(); ta.LIVE.update(live); ta.DONE[:] = done
+        ta.LIVE_VER[0] = ver; ta._rid[0] = rid; ta.CLIENTS[0] = clients
+        ta.PRIORITY_QUEUE.clear(); ta.PRIORITY_QUEUE.update(pq); ta.ADMISSION.clear(); ta.ADMISSION.update(adm)
+        ta.PRIORITY_MAX_WAIT = mw; ta.PRIORITY_WAKE = wake
+
+    def _upstream(self):
+        """A fake upstream server that holds every POST until the test releases it."""
+        up = Server(("127.0.0.1", 0), self.Up)
+        up.gate, up.arrived, up.got, up.fail = threading.Event(), threading.Event(), [], False
+        threading.Thread(target=up.serve_forever, daemon=True).start(); self.servers.append(up)
+        return up
+
+    def _configure(self, slots, reserve, host="127.0.0.1", port=8888):
+        """Register an upstream in PRIORITY_QUEUE the way the env would, keyed by (host, port)."""
+        ta.PRIORITY_QUEUE[(host, port)] = (slots, max(0, min(reserve, slots - 1)))
+
+    def _proxy(self, up, src="vllm", up_addr=None):
+        """A counting proxy pointing at `up`. `up_addr` overrides the upstream address it dials (e.g. a dead port)."""
+        host, port = up_addr or ("127.0.0.1", up.server_address[1])
+        H = type("PQueueProxy", (ta.Proxy,), {"UPH": host, "UPP": port, "SRC": src})
+        px = ta.TS(("127.0.0.1", 0), H)
+        threading.Thread(target=px.serve_forever, daemon=True).start(); self.servers.append(px)
+        return px
+
+    def _pair(self, slots=None, reserve=0, src="vllm", up=True):
+        """Fake upstream + one proxy. slots=None means the queue is off for this upstream."""
+        if up is True: up = self._upstream()
+        if slots is not None: self._configure(slots, reserve, port=up.server_address[1])
+        return up, self._proxy(up, src)
+
+    def _post(self, port, payload, path="/v1/chat/completions", headers=None):
+        box = {}
+        def run():
+            try:
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                h = {"Content-Type": "application/json"}; h.update(headers or {})
+                c.request("POST", path, body=json.dumps(payload).encode(), headers=h)
+                r = c.getresponse(); box["res"] = (r.status, r.read(), dict(r.getheaders())); c.close()
+            except Exception as e:
+                box["err"] = e
+        t = threading.Thread(target=run, daemon=True); t.start(); self.servers.append(t)
+        return box
+
+    def _get(self, port, path):
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        c.request("GET", path); r = c.getresponse(); d = r.read(); c.close(); return r.status, d
+
+    def _arrived(self, up, n, t=5):
+        deadline = time.time() + t
+        while time.time() < deadline and len(up.got) < n: time.sleep(0.02)
+        self.assertGreaterEqual(len(up.got), n, up.got)
+
+    def _waits(self, px, cls, n=1, t=3):
+        """Wait until n requests of cls are queued (or fail if that never happens)."""
+        deadline = time.time() + t
+        while time.time() < deadline and self._q(px)["waiting"][cls] < n: time.sleep(0.02)
+        self.assertGreaterEqual(self._q(px)["waiting"][cls], n)
+
+    def _q(self, px):
+        return json.loads(self._get(px.server_address[1], "/__queue")[1])
+
+    def test_priority_jumps_the_queue(self):
+        up, px = self._pair(slots=2, reserve=0)
+        for i in range(2):
+            self._post(px.server_address[1], {"prompt": "in%d" % i, "stream": False})
+            self._arrived(up, i + 1)
+        for i in range(3):
+            self._post(px.server_address[1], {"prompt": "lane%d" % i, "stream": False}, headers={"X-Request-Priority": "batch"}); self._waits(px, "low", i + 1)
+        deadline = time.time() + 2
+        while time.time() < deadline and self._q(px)["waiting"]["low"] < 3: time.sleep(0.02)
+        q = self._q(px); self.assertEqual(q["inflight"], {"high": 0, "normal": 2, "low": 0}); self.assertEqual(q["waiting"]["low"], 3)
+        self.assertEqual(len(up.got), 2)
+        self._post(px.server_address[1], {"prompt": "user", "stream": False}, headers={"X-Request-Priority": "live"})
+        deadline = time.time() + 2
+        while time.time() < deadline and self._q(px)["waiting"]["high"] < 1: time.sleep(0.02)
+        self.assertEqual(len(up.got), 2)   # no slot free yet, so the user waits too
+        up.gate.set(); self._arrived(up, 3)
+        self.assertEqual(up.got[2][0], "user")   # the freed slot went to the user, before any lane request
+        self._arrived(up, 6)
+        self.assertEqual([g[0] for g in up.got], ["in0", "in1", "user", "lane0", "lane1", "lane2"])   # lanes stay FIFO
+        deadline = time.time() + 3
+        while time.time() < deadline and sum(self._q(px)["inflight"].values()): time.sleep(0.02)
+        self.assertEqual(self._q(px)["inflight"], {"high": 0, "normal": 0, "low": 0})
+
+    def test_reservation_keeps_a_slot_for_live_users(self):
+        up, px = self._pair(slots=3, reserve=1)
+        for i in range(2):
+            self._post(px.server_address[1], {"prompt": "n%d" % i, "stream": False})
+            self._arrived(up, i + 1)
+        self.assertEqual(len(up.got), 2); self.assertEqual(self._q(px)["inflight"]["normal"], 2)
+        self._post(px.server_address[1], {"prompt": "n2", "stream": False})   # a slot is free, but not for normal
+        deadline = time.time() + 2
+        while time.time() < deadline and self._q(px)["waiting"]["normal"] < 1: time.sleep(0.02)
+        self.assertEqual(self._q(px)["waiting"]["normal"], 1)
+        self.assertEqual(len(up.got), 2)
+        self._post(px.server_address[1], {"prompt": "user", "stream": False}, headers={"X-Request-Priority": "prod"})
+        self._arrived(up, 3, t=2)   # admitted immediately, no release needed
+        self.assertEqual(up.got[2][0], "user")
+        self.assertEqual(self._q(px)["waiting"]["normal"], 1)   # the normal request still waits: only high may use the reserve
+        up.gate.set()
+        self._arrived(up, 4)
+        self.assertEqual([g[0] for g in up.got], ["n0", "n1", "user", "n2"])
+
+    def test_low_normal_ordering_header_prefix_and_stripping(self):
+        up, px = self._pair(slots=1, reserve=0)
+        self._post(px.server_address[1], {"prompt": "hold", "stream": False}, headers={"X-Request-Priority": "batch"})
+        self._arrived(up, 1)
+        port = px.server_address[1]
+        # post one at a time and wait until each is queued, so FIFO within a class is what is measured
+        self._post(port, {"prompt": "lowhdr", "stream": False}, headers={"X-Request-Priority": "BATCH"}); self._waits(px, "low", 1)   # case-insensitive
+        self._post(port, {"prompt": "lowpath", "stream": False}, path="/_p/low/v1/chat/completions"); self._waits(px, "low", 2)
+        self._post(port, {"prompt": "normhdr", "stream": False}, headers={"X-Request-Priority": "weird"}); self._waits(px, "normal", 1)   # unknown -> normal
+        self._post(port, {"prompt": "normpath", "stream": False}, path="/_p/normal/v1/chat/completions"); self._waits(px, "normal", 2)
+        self._post(port, {"prompt": "unknownclass", "stream": False}, path="/_p/bogus/v1/chat/completions"); self._waits(px, "normal", 3)   # unknown class -> normal, still stripped
+        self.assertEqual(self._q(px)["waiting"], {"high": 0, "normal": 3, "low": 2})
+        up.gate.set(); self._arrived(up, 6)
+        # normal before low, FIFO inside normal (normhdr, normpath, unknownclass), low FIFO (lowhdr, lowpath)
+        self.assertEqual([g[0] for g in up.got], ["hold", "normhdr", "normpath", "unknownclass", "lowhdr", "lowpath"])
+        for _, path, hdrs in up.got[1:]:
+            self.assertEqual(path, "/v1/chat/completions")   # prefix stripped before forwarding
+            self.assertNotIn("x-request-priority", {k.lower() for k in hdrs})
+
+    def test_get_with_prefix_passes_through_and_is_never_queued(self):
+        up, px = self._pair(slots=1, reserve=0)
+        self._post(px.server_address[1], {"prompt": "hold", "stream": False})
+        self._arrived(up, 1)
+        st, body = self._get(px.server_address[1], "/_p/high/v1/models")
+        self.assertEqual(st, 200); self.assertIn(b'"data"', body)
+        self.assertEqual(up.got[-1][:2], ("GET", "/v1/models"))
+        q = self._q(px); self.assertEqual(q["waiting"], {"high": 0, "normal": 0, "low": 0})
+        up.gate.set()
+
+    def test_stream_and_nonstream_both_complete_through_the_queue(self):
+        up, px = self._pair(slots=1, reserve=0)
+        self._post(px.server_address[1], {"prompt": "hold", "stream": False})
+        self._arrived(up, 1)
+        self.assertEqual(len(up.got), 1); self.assertEqual(self._q(px)["inflight"]["normal"], 1)   # the slot is taken
+        b1 = self._post(px.server_address[1], {"model": "plain", "prompt": "plain", "stream": False})
+        b2 = self._post(px.server_address[1], {"model": "streamy", "prompt": "streamy", "stream": True}, headers={"X-Request-Priority": "high"})
+        deadline = time.time() + 2
+        while time.time() < deadline and sum(self._q(px)["waiting"].values()) < 2: time.sleep(0.02)
+        up.gate.set(); self._arrived(up, 3)
+        self.assertEqual(up.got[1][0], "streamy")   # the high request went first
+        deadline = time.time() + 5
+        while time.time() < deadline and not all("res" in b or "err" in b for b in (b1, b2)): time.sleep(0.02)
+        self.assertNotIn("err", b1); self.assertNotIn("err", b2)
+        self.assertEqual(b1["res"][0], 200); self.assertEqual(b1["res"][1], b'{"model": "m", "usage": {"prompt_tokens": 5, "completion_tokens": 7}}')
+        self.assertEqual(b2["res"][0], 200); self.assertIn(b"[DONE]", b2["res"][1])
+        self.assertEqual(b2["res"][2].get("X-Priority-Class"), "high"); self.assertIn("X-Queue-Wait-Ms", b2["res"][2])
+        self.assertEqual(b1["res"][2].get("X-Priority-Class"), "normal")
+        self.assertGreaterEqual(int(b2["res"][2]["X-Queue-Wait-Ms"]), 5)   # the high request did wait for the slot
+        self.assertEqual(self._q(px)["inflight"], {"high": 0, "normal": 0, "low": 0})
+
+    def test_counters_still_update_and_dur_excludes_the_wait(self):
+        up, px = self._pair(slots=1, reserve=0)
+        self._post(px.server_address[1], {"prompt": "hold", "stream": False})
+        self._arrived(up, 1)
+        b = self._post(px.server_address[1], {"model": "queued", "prompt": "q", "stream": False})
+        deadline = time.time() + 2
+        while time.time() < deadline and self._q(px)["waiting"]["normal"] < 1: time.sleep(0.02)
+        time.sleep(1.0)   # the request waits about a second before it is admitted
+        up.gate.set(); self._arrived(up, 2)
+        deadline = time.time() + 5
+        while time.time() < deadline and "res" not in b and "err" not in b: time.sleep(0.02)
+        self.assertEqual(b["res"][0], 200)
+        self.assertGreaterEqual(int(b["res"][2]["X-Queue-Wait-Ms"]), 800)
+        rows = []
+        deadline = time.time() + 3
+        while time.time() < deadline and len(rows) < 2:
+            rows = sqlite3.connect(ta.DB).execute("SELECT model, input_tokens, output_tokens, source, duration_s FROM requests ORDER BY id").fetchall(); time.sleep(0.02)
+        self.assertEqual([(r[1], r[2], r[3]) for r in rows], [(5, 7, "vllm"), (5, 7, "vllm")])   # both counted
+        self.assertLess(rows[1][4], 0.5)   # the queue wait is not counted as request time
+        deadline = time.time() + 3
+        while time.time() < deadline and ta.live_state()[0]: time.sleep(0.02)
+        self.assertEqual(ta.live_state()[0], [])
+
+    def test_client_that_leaves_while_queued_never_takes_a_slot(self):
+        up, px = self._pair(slots=1, reserve=0)
+        self._post(px.server_address[1], {"prompt": "hold", "stream": False})
+        self._arrived(up, 1)
+        port = px.server_address[1]
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        body = json.dumps({"prompt": "gone", "stream": False}).encode()
+        c.putrequest("POST", "/v1/chat/completions"); c.putheader("Content-Type", "application/json"); c.putheader("Content-Length", str(len(body))); c.endheaders(); c.send(body)
+        deadline = time.time() + 2
+        while time.time() < deadline and self._q(px)["waiting"]["normal"] < 1: time.sleep(0.02)
+        self.assertEqual(self._q(px)["waiting"]["normal"], 1)
+        c.close()   # client disconnects while queued
+        deadline = time.time() + 3
+        while time.time() < deadline and self._q(px)["waiting"]["normal"]: time.sleep(0.02)
+        q = self._q(px)
+        self.assertEqual(q["waiting"]["normal"], 0); self.assertEqual(q["abandoned"], 1); self.assertEqual(q["inflight"]["normal"], 1)
+        b = self._post(px.server_address[1], {"prompt": "next", "stream": False})
+        up.gate.set(); self._arrived(up, 2)   # hold completes, freeing the slot for "next"
+        deadline = time.time() + 5
+        while time.time() < deadline and "res" not in b and "err" not in b: time.sleep(0.02)
+        self.assertEqual(b["res"][0], 200)
+        self.assertEqual([g[0] for g in up.got], ["hold", "next"])   # the abandoned request never reached upstream
+        deadline = time.time() + 3
+        while time.time() < deadline and sum(self._q(px)["inflight"].values()): time.sleep(0.02)
+        self.assertEqual(self._q(px)["inflight"], {"high": 0, "normal": 0, "low": 0})
+
+    def test_slot_is_released_after_upstream_failure(self):
+        sock = socket.socket(); sock.bind(("127.0.0.1", 0)); dead = sock.getsockname()[1]; sock.close()
+        up, px = self._pair(slots=1, reserve=0, up=type("Dead", (), {"server_address": ("127.0.0.1", dead)})())
+        st, _ = req(px.server_address[1], "POST", "/v1/chat/completions", {"model": "gone", "stream": False})
+        self.assertEqual(st, 502)
+        q = self._q(px); self.assertEqual(q["inflight"], {"high": 0, "normal": 0, "low": 0}); self.assertEqual(q["admitted"]["normal"], 1)
+        st, _ = req(px.server_address[1], "POST", "/v1/chat/completions", {"model": "gone2", "stream": False})   # the slot is free again
+        self.assertEqual(st, 502)
+        self.assertEqual(self._q(px)["admitted"]["normal"], 2)
+
+    def test_slot_is_released_after_client_abort_mid_stream(self):
+        up, px = self._pair(slots=1, reserve=0)
+        self._post(px.server_address[1], {"prompt": "hold", "stream": False})
+        self._arrived(up, 1)
+        port = px.server_address[1]
+        s = socket.create_connection(("127.0.0.1", port), timeout=5); self.clients.append(s)
+        body = json.dumps({"model": "abort", "stream": True}).encode()
+        s.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+        deadline = time.time() + 2
+        while time.time() < deadline and self._q(px)["waiting"]["normal"] < 1: time.sleep(0.02)
+        up.gate.set(); self._arrived(up, 2)
+        deadline = time.time() + 3
+        while time.time() < deadline and s.recv(4096) == b"": time.sleep(0.02)   # the stream starts
+        s.close()   # abort while the upstream is still streaming
+        deadline = time.time() + 5
+        while time.time() < deadline and self._q(px)["inflight"]["normal"]: time.sleep(0.02)
+        self.assertEqual(self._q(px)["inflight"], {"high": 0, "normal": 0, "low": 0})
+        b = self._post(px.server_address[1], {"prompt": "after", "stream": False})
+        deadline = time.time() + 5
+        while time.time() < deadline and "res" not in b and "err" not in b: time.sleep(0.02)
+        self.assertEqual(b["res"][0], 200)
+
+    def test_max_wait_times_out_with_503(self):
+        ta.PRIORITY_MAX_WAIT = 1.0
+        up, px = self._pair(slots=1, reserve=0)
+        self._post(px.server_address[1], {"prompt": "hold", "stream": False})
+        self._arrived(up, 1)
+        t, body = time.time(), json.dumps({"prompt": "impatient", "stream": False}).encode()
+        c = http.client.HTTPConnection("127.0.0.1", px.server_address[1], timeout=10)
+        c.request("POST", "/v1/chat/completions", body=body, headers={"Content-Type": "application/json"})
+        r = c.getresponse(); d = r.read(); c.close()
+        self.assertEqual(r.status, 503); self.assertEqual(r.getheader("Retry-After"), "30"); self.assertIn(b"priority queue", d)
+        self.assertLess(time.time() - t, 5)
+        q = self._q(px); self.assertEqual(q["timed_out"], 1); self.assertEqual(q["waiting"]["normal"], 0)
+        self.assertEqual([g[0] for g in up.got], ["hold"])
+        up.gate.set()
+
+    def test_disabled_proxy_adds_no_headers_and_no_delay(self):
+        up, px = self._pair(slots=None)
+        boxes = [self._post(px.server_address[1], {"prompt": "p%d" % i, "stream": False}) for i in range(6)]   # many at once
+        self._arrived(up, 6, t=3)   # every one reaches the upstream even though the fake holds them
+        up.gate.set()
+        deadline = time.time() + 5
+        while time.time() < deadline and not all("res" in b or "err" in b for b in boxes): time.sleep(0.02)
+        for b in boxes:
+            self.assertEqual(b["res"][0], 200); self.assertNotIn("X-Priority-Class", b["res"][2]); self.assertNotIn("X-Queue-Wait-Ms", b["res"][2])
+        q = self._q(px); self.assertEqual(q["enabled"], False); self.assertEqual(q["admitted"], {"high": 0, "normal": 0, "low": 0})
+
+    def test_unconfigured_upstream_is_not_queued(self):
+        up = self._upstream()
+        px = self._proxy(up, src="llamacpp")   # this upstream is not in PRIORITY_QUEUE
+        boxes = [self._post(px.server_address[1], {"prompt": "p%d" % i, "stream": False}) for i in range(3)]
+        self._arrived(up, 3, t=3)
+        up.gate.set()
+        deadline = time.time() + 5
+        while time.time() < deadline and not all("res" in b or "err" in b for b in boxes): time.sleep(0.02)
+        self.assertEqual(self._q(px)["enabled"], False)
+        self.assertNotIn("X-Priority-Class", boxes[0]["res"][2])
+
+    def test_queue_endpoint_reports_inflight_waiting_admitted(self):
+        up, px = self._pair(slots=2, reserve=1)
+        q0 = self._q(px)
+        self.assertEqual(q0["enabled"], True); self.assertEqual(q0["upstream"], "127.0.0.1:%d" % up.server_address[1])
+        self.assertIn(q0["upstream"], q0["all"]); self.assertEqual(q0["all"][q0["upstream"]]["slots"], 2)
+        self._post(px.server_address[1], {"prompt": "a", "stream": False})
+        self._arrived(up, 1)
+        self._post(px.server_address[1], {"prompt": "b", "stream": False}, headers={"X-Request-Priority": "high"})
+        self._arrived(up, 2)
+        self.assertEqual(len(up.got), 2); self.assertEqual(self._q(px)["inflight"], {"high": 1, "normal": 1, "low": 0})
+        self._post(px.server_address[1], {"prompt": "c", "stream": False})   # normal, reserve held for high: waits
+        deadline = time.time() + 2
+        while time.time() < deadline and self._q(px)["waiting"]["normal"] < 1: time.sleep(0.02)
+        q = self._q(px)
+        self.assertEqual((q["slots"], q["reserve"]), (2, 1))
+        self.assertEqual(q["inflight"], {"high": 1, "normal": 1, "low": 0}); self.assertEqual(q["waiting"], {"high": 0, "normal": 1, "low": 0})
+        self.assertEqual(q["admitted"], {"high": 1, "normal": 1, "low": 0})
+        self.assertEqual(q["max_wait_s"], ta.PRIORITY_MAX_WAIT); self.assertEqual((q["timed_out"], q["abandoned"]), (0, 0))
+        self.assertEqual(len(up.got), 2)   # /__queue never went upstream
+        up.gate.set(); self._arrived(up, 3)
+        deadline = time.time() + 3
+        while time.time() < deadline and sum(self._q(px)["inflight"].values()): time.sleep(0.02)
+        self.assertEqual(self._q(px)["inflight"], {"high": 0, "normal": 0, "low": 0})
+
+
+    def test_two_proxy_ports_sharing_one_upstream_share_the_queue(self):
+        # Two counting ports (different SRC labels) -> the SAME fake upstream. One slot: a high request on port B must
+        # overtake a lane request already queued through port A, and both ports count against the same slot cap.
+        up = self._upstream()
+        self._configure(1, 0, port=up.server_address[1])
+        pa = self._proxy(up, src="vllm")        # e.g. :8889
+        pb = self._proxy(up, src="deepseek")    # e.g. :8892, same upstream
+        self.assertIs(ta.admission_for("127.0.0.1", up.server_address[1]), ta.admission_for("127.0.0.1", up.server_address[1]))
+        self._post(pa.server_address[1], {"prompt": "hold", "stream": False})   # fills the one shared slot
+        self._arrived(up, 1)
+        lane = self._post(pa.server_address[1], {"prompt": "laneA", "stream": False}, headers={"X-Request-Priority": "lane"})
+        self._waits(pa, "low", 1)
+        self.assertEqual(self._q(pa)["waiting"]["low"], 1)
+        self.assertEqual(self._q(pb)["waiting"]["low"], 1)   # the same queue, seen from the other port
+        self.assertEqual(self._q(pa)["upstream"], self._q(pb)["upstream"])
+        high = self._post(pb.server_address[1], {"prompt": "userB", "stream": False}, headers={"X-Request-Priority": "live"})
+        self._waits(pb, "high", 1)
+        self.assertEqual(len(up.got), 1)   # both wait: the slot is full
+        up.gate.set(); self._arrived(up, 3)
+        self.assertEqual([g[0] for g in up.got], ["hold", "userB", "laneA"])   # B's high jumped A's lane
+        deadline = time.time() + 5
+        while time.time() < deadline and not all("res" in b or "err" in b for b in (lane, high)): time.sleep(0.02)
+        self.assertEqual(lane["res"][0], 200); self.assertEqual(high["res"][0], 200)
+        self.assertEqual(high["res"][2].get("X-Priority-Class"), "high"); self.assertEqual(lane["res"][2].get("X-Priority-Class"), "low")
+        q = self._q(pa)
+        self.assertEqual(q["inflight"], {"high": 0, "normal": 0, "low": 0})
+        self.assertEqual(q["admitted"], {"high": 1, "normal": 1, "low": 1})   # one shared tally for both ports
+
+
 if __name__ == "__main__":
     unittest.main()

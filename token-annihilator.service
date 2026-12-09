@@ -34,6 +34,9 @@ WorkingDirectory=%h/token-annihilation-dashboard
 # llama.cpp only, proxy fixed on 8081 (server stays on 8080, clients use 8081). Turn the log tail off too:
 # Environment=LLAMA_LOG=
 # Environment=OPENAI_PROXIES=llamacpp:8081=127.0.0.1:8080
+# Hold lane requests back so live user requests go first. Keyed by the UPSTREAM (host:port), not the
+# counting port, so several ports sharing one upstream share one slot pool. host:port:slots:reserve:
+# Environment=PRIORITY_QUEUE=10.20.0.3:8888:4:1,10.20.0.2:8894:8:1
 # Environment=STATS_DB=%h/token-annihilation-dashboard/stats.db
 # Environment=OLLAMA_PROXY=0
 # Environment=DASH_BIND=127.0.0.1 PROXY_PORT=11435 DASH_PORT=11480
