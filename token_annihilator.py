@@ -459,7 +459,7 @@ class Proxy(http.server.BaseHTTPRequestHandler):
                     # for out-1 tokens; scale it up to all out tokens.
                     eval_s = (t_last - t_first) * out / (out - 1)
                 if r.status < 400: note_proxied(self.UPH, self.UPP, inp, out)
-                new_ms = log_row(ts=t0, model=model, endpoint=path, inp=inp, out=out, dur=time.time() - t0, eval_s=eval_s, status=r.status, source=src)
+                new_ms = log_row(ts=t0, model=recorded_model((self.UPH, self.UPP), model), endpoint=path, inp=inp, out=out, dur=time.time() - t0, eval_s=eval_s, status=r.status, source=src)
                 with LIVE_LOCK:
                     est = (LIVE.pop(rid, None) or {}).get("out_est", 0); live_bump()   # tokens the gauge already saw stream in
                     DONE.append((LIVE_VER[0], {"model": model, "name": real_model((self.UPH, self.UPP), model), "endpoint": path, "in": inp or 0, "out": out or 0, "est": est, "dur": round(time.time() - t0, 2), "eval_s": eval_s, "src": src, "ms": new_ms}))
@@ -1419,11 +1419,12 @@ def page():
 # The default is the Spark Monitor hub on this machine, which reads what is running on each node; a machine without it
 # just keeps showing the model names from the requests. MODEL_IDENTITY_URL= (empty) turns it off. Only ever a GET.
 IDENTITY_URL = os.environ.get("MODEL_IDENTITY_URL", "http://127.0.0.1:11481/api/engines").strip()
-IDENTITY = {"t": 0.0, "map": {}}   # "host:port" -> label or None; t = last good refresh
+IDENTITY = {"t": 0.0, "map": {}, "build": {}}   # "host:port" -> label or None (map) / loaded build name or None (build); t = last good refresh
 IDENTITY_FRESH = 90.0              # seconds a refresh is trusted before falling back to the request's own model name
 
-def fetch_identity(url=None, timeout=1.5):
-    """GET the engine list. Returns {"host:port": label-or-None}, or None when it can't be read."""
+def fetch_identity(url=None, timeout=1.5, builds=None):
+    """GET the engine list. Returns {"host:port": label-or-None}, or None when it can't be read.
+    If a dict is passed as builds, it is filled with {"host:port": loaded build name or None} from each engine's optional "build"."""
     url = IDENTITY_URL if url is None else url
     if not url: return None
     try:
@@ -1432,22 +1433,60 @@ def fetch_identity(url=None, timeout=1.5):
         out = {}
         for e in o["engines"]:
             m = e.get("model")
-            out["%s:%s" % (e["host"], int(e["port"]))] = (str(m).strip() or None) if m else None
+            key = "%s:%s" % (e["host"], int(e["port"]))
+            out[key] = (str(m).strip() or None) if m else None
+            if builds is not None:
+                b = e.get("build")
+                builds[key] = (str(b).strip() or None) if b else None
         return out
     except Exception:
         return None
 
 def identity_loop():
     while True:
-        m = fetch_identity()
-        if m is not None: IDENTITY["map"], IDENTITY["t"] = m, time.time()
+        bl = {}
+        m = fetch_identity(builds=bl)
+        if m is not None: IDENTITY["map"], IDENTITY["build"], IDENTITY["t"] = m, bl, time.time()
         time.sleep(10)
 
 def identity_fresh(now=None):
     return bool(IDENTITY["t"]) and (time.time() if now is None else now) - IDENTITY["t"] <= IDENTITY_FRESH
 
+# Two builds of one model can answer under the same served alias (the alias is kept so clients keep working), so the
+# alias alone can't tell a leaderboard row which build produced it. The hub also reports the loaded build, named after
+# its model directory. When the alias does not already name that build, the build name is what gets recorded and shown.
+def _alias_nums(s):
+    return re.findall(r"\d+(?:\.\d+)*", (s or "").split("/")[-1])
+
+def alias_matches_build(alias, build):
+    """True when the served alias is just a name for this build (so the row keeps the alias it always had):
+    its normalised text sits inside the build name ('qwen3.8-flash-next' in 'Qwen3.8 Flash Next NVFP4'), or every
+    number in it appears in the build ('nemotron-3.5-super-vl' vs 'Nemotron 3.5 Super NVFP4'). An alias with a number
+    the build lacks ('...Flash-1017' vs a build 'Flash 1214 ...') names another build."""
+    norm = lambda s: re.sub(r"[^a-z0-9]", "", (s or "").split("/")[-1].lower())
+    a, b = norm(alias), norm(build)
+    if not a or not b: return False
+    if a in b: return True
+    na = _alias_nums(alias)
+    return bool(na) and set(na) <= set(_alias_nums(build))
+
+def loaded_build(up, alias):
+    """The build loaded behind upstream (host, port) when the request's alias does not already name it, else None."""
+    try:
+        if up and alias and identity_fresh():
+            b = (IDENTITY.get("build") or {}).get("%s:%s" % (up[0], int(up[1])))
+            if b and not alias_matches_build(alias, b): return b
+    except Exception: pass
+    return None
+
+def recorded_model(up, alias):
+    """The model name a finished request is stored (and ranked) under: the loaded build, else the request's own name."""
+    return loaded_build(up, alias) or alias
+
 def real_model(up, alias):
     """The model really running behind upstream (host, port), else the name the request used."""
+    b = loaded_build(up, alias)
+    if b: return b
     try:
         if up and identity_fresh():
             lab = IDENTITY["map"].get("%s:%s" % (up[0], int(up[1])))
