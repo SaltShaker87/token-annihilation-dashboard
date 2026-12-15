@@ -2451,6 +2451,62 @@ class RealModelNameTests(unittest.TestCase):
         self.assertIsNone(ta.fetch_identity("http://127.0.0.1:1/api/engines", timeout=0.3))
         self.assertIsNone(ta.fetch_identity(""))
 
+    # --- builds that share one served alias -------------------------------------------------------------------
+    NEW = "DeepSeek V4.1 Flash 1214 EXL3 v3 2.9bpw"
+
+    def fresh_build(self, mp, bl):
+        ta.IDENTITY["map"], ta.IDENTITY["build"], ta.IDENTITY["t"] = mp, bl, time.time()
+
+    def test_alias_matches_build(self):
+        m = ta.alias_matches_build
+        self.assertTrue(m("qwen3.8-flash-next", "Qwen3.8 Flash Next NVFP4"))
+        self.assertTrue(m("nemotron-3.5-super-vl", "Nemotron 3.5 Super NVFP4"))
+        self.assertTrue(m(self.ALIAS, "DeepSeek V4.1 Flash 1017 EXL3 v2"))     # the old build keeps its alias row
+        self.assertFalse(m(self.ALIAS, self.NEW))                              # the new build under the old alias
+        self.assertFalse(m(None, self.NEW))
+        self.assertFalse(m("qwen", None))
+
+    def test_new_build_is_recorded_under_its_own_name_old_keeps_the_alias(self):
+        up = ("10.20.0.3", 8888)
+        self.fresh_build({"10.20.0.3:8888": "DeepSeek"}, {"10.20.0.3:8888": self.NEW})
+        self.assertEqual(ta.recorded_model(up, self.ALIAS), self.NEW)
+        self.assertEqual(ta.real_model(up, self.ALIAS), self.NEW)
+        # The old build was loaded: its directory name carries 1017, so the alias row it always had is kept.
+        self.fresh_build({"10.20.0.3:8888": "DeepSeek"}, {"10.20.0.3:8888": "DeepSeek V4.1 Flash 1017 EXL3 v2"})
+        self.assertEqual(ta.recorded_model(up, self.ALIAS), self.ALIAS)
+        self.assertEqual(ta.real_model(up, self.ALIAS), "DeepSeek")
+
+    def test_build_never_changes_other_engines_or_unknown_builds(self):
+        self.fresh_build({"10.20.0.3:8888": "DeepSeek", "10.20.0.2:8888": "Qwen"},
+                         {"10.20.0.3:8888": self.NEW, "10.20.0.2:8888": "Qwen3.8 Flash Next NVFP4"})
+        self.assertEqual(ta.recorded_model(("10.20.0.2", 8888), "qwen3.8-flash-next"), "qwen3.8-flash-next")
+        self.assertEqual(ta.recorded_model(("9.9.9.9", 1), self.ALIAS), self.ALIAS)       # unlisted upstream
+        self.fresh_build({"10.20.0.3:8888": "DeepSeek"}, {"10.20.0.3:8888": None})         # hub could not tell the build
+        self.assertEqual(ta.recorded_model(("10.20.0.3", 8888), self.ALIAS), self.ALIAS)
+        self.assertIsNone(ta.recorded_model(("10.20.0.3", 8888), None))                    # no model on the request: nothing to rename
+        ta.IDENTITY["build"] = {"10.20.0.3:8888": self.NEW}; ta.IDENTITY["t"] = time.time() - 3600   # stale hub data
+        self.assertEqual(ta.recorded_model(("10.20.0.3", 8888), self.ALIAS), self.ALIAS)
+        del ta.IDENTITY["build"]                                                           # an older identity dict without builds
+        ta.IDENTITY["t"] = time.time()
+        self.assertEqual(ta.recorded_model(("10.20.0.3", 8888), self.ALIAS), self.ALIAS)
+
+    def test_fetch_identity_fills_builds(self):
+        body = json.dumps({"ok": True, "engines": [{"id": "deepseek", "host": "10.20.0.3", "port": 8888, "model": "DeepSeek", "build": self.NEW},
+                                                    {"id": "nemotron", "host": "10.20.0.2", "port": 8888, "model": None},
+                                                    {"id": "x", "host": "10.20.0.9", "port": 1, "model": "Qwen", "build": None}]}).encode()
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def do_GET(self): self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            bl = {}
+            m = ta.fetch_identity("http://127.0.0.1:%d/api/engines" % srv.server_address[1], builds=bl)
+            self.assertEqual(m, {"10.20.0.3:8888": "DeepSeek", "10.20.0.2:8888": None, "10.20.0.9:1": "Qwen"})
+            self.assertEqual(bl, {"10.20.0.3:8888": self.NEW, "10.20.0.2:8888": None, "10.20.0.9:1": None})
+        finally:
+            srv.shutdown(); srv.server_close()
+
     def test_page_shows_a_name_when_idle(self):
         page = ta.PAGE
         self.assertIn("function idleModel()", page)
@@ -2460,6 +2516,53 @@ class RealModelNameTests(unittest.TestCase):
         self.assertIn("f.name||f.model", page)
         # draw() sets the idle name unless a finished request is on show
         self.assertIn("if(!doneShown)$('nm').innerHTML=idleModel()", page)
+
+
+class BuildLeaderboardEndToEnd(unittest.TestCase):
+    """A request answered by a new build behind an old alias lands on the leaderboard under the build's name."""
+
+    ALIAS = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+    NEW = "DeepSeek V4.1 Flash 1214 EXL3 v3 2.9bpw"
+    UP, PX, DASH, HUB = 19230, 18236, 18280, 18281
+
+    def test_leaderboard_has_a_row_per_build(self):
+        tmp = tempfile.mkdtemp(prefix="annihilator-build-")
+        s = Server(("127.0.0.1", self.UP), Handler); s.seen = []
+        s.gets = {"/v1/models": '{"object":"list","data":[{"id":"%s","owned_by":"vllm"}]}' % self.ALIAS}
+        one = '{"model":"%s","usage":{"prompt_tokens":5,"completion_tokens":7}}' % self.ALIAS
+        s.queue = {"/v1/chat/completions": [one, one]}
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+        engines = {"build": self.NEW}
+        class Hub(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def do_GET(self):
+                b = json.dumps({"ok": True, "engines": [{"id": "ds", "host": "127.0.0.1", "port": BuildLeaderboardEndToEnd.UP, "model": "DeepSeek", "build": engines["build"]}]}).encode()
+                self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+        hub = http.server.ThreadingHTTPServer(("127.0.0.1", self.HUB), Hub)
+        threading.Thread(target=hub.serve_forever, daemon=True).start()
+        env = dict(os.environ, STATS_DB=os.path.join(tmp, "stats.db"), DASH_BIND="127.0.0.1", DASH_PORT=str(self.DASH), PROXY_BIND="127.0.0.1",
+                   PROXY_PORT=str(self.PX + 1), UPSTREAM_HOST="127.0.0.1", UPSTREAM_PORT="1", LLAMA_LOG="",
+                   OPENAI_PROXIES="vllm:%d=127.0.0.1:%d" % (self.PX, self.UP), AUTO_DETECT="0",
+                   MODEL_IDENTITY_URL="http://127.0.0.1:%d/api/engines" % self.HUB)
+        proc = subprocess.Popen([sys.executable, os.path.join(HERE, "token_annihilator.py")], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        try:
+            boot = ""; deadline = time.time() + 8
+            while time.time() < deadline and "vLLM proxy" not in boot: boot += proc.stdout.readline()
+            time.sleep(1.0)   # the first hub poll
+            self.assertEqual(req(self.PX, "POST", "/v1/chat/completions", {"model": self.ALIAS})[0], 200)
+            lb = {}
+            for _ in range(40):
+                lb = {m["model"]: m for m in json.loads(req(self.DASH, "GET", "/api/stats")[1])["leaderboard"]}
+                if lb: break
+                time.sleep(0.1)
+            self.assertIn(self.NEW, lb)
+            self.assertNotIn(self.ALIAS, lb)
+            self.assertEqual(lb[self.NEW]["tout"], 7)
+        finally:
+            proc.terminate()
+            try: proc.wait(timeout=3)
+            except subprocess.TimeoutExpired: proc.kill()
+            proc.stdout.close(); hub.shutdown(); hub.server_close(); s.shutdown(); s.server_close()
 
 
 if __name__ == "__main__":
